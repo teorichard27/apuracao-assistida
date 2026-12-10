@@ -1,4 +1,4 @@
-import{a as e,i as t,n,r,s as i,t as a}from"./nucleo.worker-DE2YY_UC.js";const o=[/* #__PURE__ */ Object.assign({"../../packages/nucleo/src/apuracao/devolucoes.ts":`import { Decimal } from 'decimal.js';\r
+import{a as e,i as t,n,r,s as i,t as a}from"./nucleo.worker-os_YKHyL.js";const o=[/* #__PURE__ */ Object.assign({"../../packages/nucleo/src/apuracao/devolucoes.ts":`import { Decimal } from 'decimal.js';\r
 import type { DatabaseSync } from 'node:sqlite';\r
 import { consultar, type Contexto } from '../auditoria/base.ts';\r
 import type { Documento, Item } from '../dominio/documento.ts';\r
