@@ -1,4 +1,4 @@
-import{i as e,n as t,t as n}from"./nucleo.worker-GvhZSe_A.js";const r=[/* #__PURE__ */ Object.assign({"../../packages/nucleo/src/apuracao/devolucoes.ts":`import { Decimal } from 'decimal.js';\r
+import{a as e,i as t,n,r,s as i,t as a}from"./nucleo.worker-DE2YY_UC.js";const o=[/* #__PURE__ */ Object.assign({"../../packages/nucleo/src/apuracao/devolucoes.ts":`import { Decimal } from 'decimal.js';\r
 import type { DatabaseSync } from 'node:sqlite';\r
 import { consultar, type Contexto } from '../auditoria/base.ts';\r
 import type { Documento, Item } from '../dominio/documento.ts';\r
@@ -14333,109 +14333,125 @@ export async function relatorioSped(db: DatabaseSync, empresa: string, competenc
   }
   await wb.xlsx.writeFile(caminho);
 }
-`,"../../packages/nucleo/src/sped/gravar.ts":`// Gravação dos arquivos SPED lidos da pasta de entrada (etapa S1). Somente leitura nos arquivos; no banco, só inserção
-// (o mesmo arquivo, pelo SHA-256, não entra duas vezes). A versão em uso de cada período é escolhida na consulta (versaoEmUso).
-
-import { createHash } from 'node:crypto';
-import { readdirSync, readFileSync, statSync } from 'node:fs';
-import { basename, join, relative } from 'node:path';
-import type { DatabaseSync } from 'node:sqlite';
-import { gzipSync } from 'node:zlib';
-import { registrarOperacao } from '../dados/operacoes.ts';
-import { decodificar, lerSped, pareceSped, valorSped, type TipoSped } from './leitor.ts';
-
-export interface ArquivoSpedLido {
-  arquivo: string;
-  situacao: 'novo' | 'ja_importado' | 'nao_sped' | 'erro';
-  tipo?: TipoSped;
-  cnpj?: string;
-  competencia?: string;
-  retificadora?: boolean;
-  documentos?: number;
-  /** A empresa (CNPJ do 0000) está no cadastro do programa? */
-  empresaCadastrada?: boolean;
-  mensagem?: string;
-}
-
-export interface RelatorioSped { arquivos: ArquivoSpedLido[]; novos: number; jaImportados: number; naoSped: number; erros: number }
-
-/** Todos os .txt da pasta (e subpastas, até 8 níveis), em ordem alfabética. */
-export function listarTxt(raiz: string): string[] {
-  const saida: string[] = [];
-  const visitar = (p: string, nivel: number): void => {
-    for (const nome of readdirSync(p).sort((a, b) => a.localeCompare(b))) {
-      if (nome.startsWith('~$') || nome.startsWith('.')) continue;
-      const c = join(p, nome);
-      let s;
-      try { s = statSync(c); } catch { continue; }
-      if (s.isDirectory()) { if (nivel < 8) visitar(c, nivel + 1); continue; }
-      if (nome.toLowerCase().endsWith('.txt')) saida.push(c);
-    }
-  };
-  visitar(raiz, 0);
-  return saida;
-}
-
-const num = (v: string | undefined): string => valorSped(v);
-
-export function importarSpeds(db: DatabaseSync, pasta: string, op: { usuario?: string } = {}): RelatorioSped {
-  const rel: RelatorioSped = { arquivos: [], novos: 0, jaImportados: 0, naoSped: 0, erros: 0 };
-  const existe = db.prepare('SELECT id FROM sped_arquivo WHERE sha256 = ?');
-  const empresa = db.prepare('SELECT 1 FROM empresa WHERE cnpj = ?');
-  const insArq = db.prepare(\`INSERT INTO sped_arquivo (tipo, cnpj, competencia, dt_ini, dt_fin, retificadora, versao_leiaute, nome, nome_arquivo, modificado_em, sha256, linhas, documentos, e110_json, avisos_json, conteudo, importado_em, importado_por)
-    VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)\`);
-  const insDoc = db.prepare(\`INSERT INTO sped_documento (arquivo_id, registro, linha, estabelecimento, ind_oper, ind_emit, cod_mod, cod_sit, serie, numero, chave, dt_doc, dt_e_s, vl_doc, vl_bc_icms, vl_icms, vl_ipi, vl_pis, vl_cofins, participante, campos_json, analiticos_json, itens_json)
-    VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)\`);
-  for (const caminho of listarTxt(pasta)) {
-    const nomeRel = relative(pasta, caminho) || basename(caminho);
-    let bytes: Buffer;
-    try { bytes = readFileSync(caminho); } catch (e) { rel.erros++; rel.arquivos.push({ arquivo: nomeRel, situacao: 'erro', mensagem: (e as Error).message }); continue; }
-    const texto = decodificar(new Uint8Array(bytes));
-    if (!pareceSped(texto)) { rel.naoSped++; rel.arquivos.push({ arquivo: nomeRel, situacao: 'nao_sped' }); continue; }
-    const sha = createHash('sha256').update(bytes).digest('hex');
-    try {
-      const s = lerSped(texto);
-      const base = { arquivo: nomeRel, tipo: s.tipo, cnpj: s.cnpj, competencia: s.competencia, retificadora: s.retificadora, documentos: s.documentos.length, empresaCadastrada: Boolean(empresa.get(s.cnpj)) };
-      if (existe.get(sha)) { rel.jaImportados++; rel.arquivos.push({ ...base, situacao: 'ja_importado' }); continue; }
-      db.exec('BEGIN');
-      try {
-        const r = insArq.run(s.tipo, s.cnpj, s.competencia, s.dtIni, s.dtFin, s.retificadora ? 1 : 0, s.versaoLeiaute, s.nome, basename(caminho), statSync(caminho).mtime.toISOString(), sha,
-          s.linhas.length, s.documentos.length, s.e110 ? JSON.stringify(s.e110) : null, JSON.stringify(s.avisos), gzipSync(bytes), new Date().toISOString(), op.usuario ?? null);
-        const id = Number(r.lastInsertRowid);
-        for (const d of s.documentos) {
-          const c = d.campos;
-          insDoc.run(id, d.registro, d.linha, d.estabelecimento, c.IND_OPER ?? null, c.IND_EMIT ?? null, c.COD_MOD ?? null, c.COD_SIT ?? null, c.SER ?? null, c.NUM_DOC ?? null,
-            (d.registro === 'C100' ? c.CHV_NFE : c.CHV_CTE)?.trim() || null, c.DT_DOC ?? null, (d.registro === 'C100' ? c.DT_E_S : c.DT_A_P) ?? null,
-            num(c.VL_DOC), num(c.VL_BC_ICMS), num(c.VL_ICMS), num(c.VL_IPI), num(c.VL_PIS), num(c.VL_COFINS), d.participante, JSON.stringify(c), JSON.stringify(d.analiticos), JSON.stringify(d.itens));
-        }
-        db.exec('COMMIT');
-      } catch (e) { db.exec('ROLLBACK'); throw e; }
-      rel.novos++;
-      rel.arquivos.push({ ...base, situacao: 'novo' });
-    } catch (e) {
-      rel.erros++;
-      rel.arquivos.push({ arquivo: nomeRel, situacao: 'erro', mensagem: (e as Error).message });
-    }
-  }
-  if (rel.novos > 0 || rel.erros > 0) {
-    registrarOperacao(db, { origem: 'sistema', acao: 'sped.importar', alvo: pasta, resultado: rel.erros ? 'erro' : 'ok', usuario: op.usuario,
-      mensagem: \`\${rel.novos} arquivo(s) SPED gravado(s), \${rel.jaImportados} já importado(s), \${rel.erros} com erro\`, detalhe: rel.arquivos.filter((a) => a.situacao !== 'nao_sped') });
-  }
-  return rel;
-}
-
-export interface VersaoSped { id: number; tipo: TipoSped; cnpj: string; competencia: string; retificadora: boolean; nomeArquivo: string; modificadoEm: string | null; importadoEm: string; documentos: number }
-
-/**
- * Versão em uso de um período (tipo + CNPJ + competência): a retificadora, se houver; entre as do mesmo tipo, a de data de arquivo mais
- * recente; empate, a última importada. As outras ficam no banco e aparecem na tela como "outras versões".
- */
-export function versoesDoPeriodo(db: DatabaseSync, tipo: TipoSped, cnpj: string, competencia: string): VersaoSped[] {
-  return (db.prepare(\`SELECT id, tipo, cnpj, competencia, retificadora, nome_arquivo, modificado_em, importado_em, documentos FROM sped_arquivo
-      WHERE tipo = ? AND cnpj = ? AND competencia = ? ORDER BY retificadora DESC, coalesce(modificado_em, '') DESC, id DESC\`).all(tipo, cnpj, competencia) as
-      { id: number; tipo: TipoSped; cnpj: string; competencia: string; retificadora: number; nome_arquivo: string; modificado_em: string | null; importado_em: string; documentos: number }[])
-    .map((r) => ({ id: r.id, tipo: r.tipo, cnpj: r.cnpj, competencia: r.competencia, retificadora: r.retificadora === 1, nomeArquivo: r.nome_arquivo, modificadoEm: r.modificado_em, importadoEm: r.importado_em, documentos: r.documentos }));
-}
+`,"../../packages/nucleo/src/sped/gravar.ts":`// Gravação dos arquivos SPED lidos da pasta de entrada (etapa S1). Somente leitura nos arquivos; no banco, só inserção\r
+// (o mesmo arquivo, pelo SHA-256, não entra duas vezes). A versão em uso de cada período é escolhida na consulta (versaoEmUso).\r
+\r
+import { createHash } from 'node:crypto';\r
+import { readdirSync, readFileSync, statSync } from 'node:fs';\r
+import { basename, join, relative } from 'node:path';\r
+import type { DatabaseSync } from 'node:sqlite';\r
+import { gzipSync } from 'node:zlib';\r
+import { registrarOperacao } from '../dados/operacoes.ts';\r
+import { decodificar, lerSped, pareceSped, valorSped, type TipoSped } from './leitor.ts';\r
+\r
+export interface ArquivoSpedLido {\r
+  arquivo: string;\r
+  situacao: 'novo' | 'ja_importado' | 'nao_sped' | 'erro';\r
+  tipo?: TipoSped;\r
+  cnpj?: string;\r
+  competencia?: string;\r
+  retificadora?: boolean;\r
+  documentos?: number;\r
+  /** A empresa (CNPJ do 0000) está no cadastro do programa? */\r
+  empresaCadastrada?: boolean;\r
+  mensagem?: string;\r
+}\r
+\r
+export interface RelatorioSped { arquivos: ArquivoSpedLido[]; novos: number; jaImportados: number; naoSped: number; erros: number }\r
+\r
+/** Todos os .txt da pasta (e subpastas, até 8 níveis), em ordem alfabética. */\r
+export function listarTxt(raiz: string): string[] {\r
+  const saida: string[] = [];\r
+  const visitar = (p: string, nivel: number): void => {\r
+    for (const nome of readdirSync(p).sort((a, b) => a.localeCompare(b))) {\r
+      if (nome.startsWith('~$') || nome.startsWith('.')) continue;\r
+      const c = join(p, nome);\r
+      let s;\r
+      try { s = statSync(c); } catch { continue; }\r
+      if (s.isDirectory()) { if (nivel < 8) visitar(c, nivel + 1); continue; }\r
+      if (nome.toLowerCase().endsWith('.txt')) saida.push(c);\r
+    }\r
+  };\r
+  visitar(raiz, 0);\r
+  return saida;\r
+}\r
+\r
+const num = (v: string | undefined): string => valorSped(v);\r
+\r
+/** Um arquivo .txt já lido (da pasta de entrada ou enviado pela tela, na versão do navegador). */\r
+export interface SpedEmMemoria { nome: string; bytes: Uint8Array; modificadoEm?: string | null }\r
+\r
+export function importarSpeds(db: DatabaseSync, pasta: string, op: { usuario?: string } = {}): RelatorioSped {\r
+  const itens: (SpedEmMemoria | { nome: string; erro: string })[] = listarTxt(pasta).map((caminho) => {\r
+    const nome = relative(pasta, caminho) || basename(caminho);\r
+    try { return { nome, bytes: new Uint8Array(readFileSync(caminho)), modificadoEm: statSync(caminho).mtime.toISOString() }; } catch (e) { return { nome, erro: (e as Error).message }; }\r
+  });\r
+  return gravarSpeds(db, itens, pasta, op);\r
+}\r
+\r
+/** Arquivos SPED enviados pela tela Importar (versão do navegador, sem pasta de entrada). Mesmo tratamento da leitura da pasta. */\r
+export function importarSpedsEmMemoria(db: DatabaseSync, itens: SpedEmMemoria[], op: { usuario?: string } = {}): RelatorioSped {\r
+  return gravarSpeds(db, itens, 'envio pela tela', op);\r
+}\r
+\r
+function gravarSpeds(db: DatabaseSync, itens: (SpedEmMemoria | { nome: string; erro: string })[], alvo: string, op: { usuario?: string }): RelatorioSped {\r
+  const rel: RelatorioSped = { arquivos: [], novos: 0, jaImportados: 0, naoSped: 0, erros: 0 };\r
+  const existe = db.prepare('SELECT id FROM sped_arquivo WHERE sha256 = ?');\r
+  const empresa = db.prepare('SELECT 1 FROM empresa WHERE cnpj = ?');\r
+  const insArq = db.prepare(\`INSERT INTO sped_arquivo (tipo, cnpj, competencia, dt_ini, dt_fin, retificadora, versao_leiaute, nome, nome_arquivo, modificado_em, sha256, linhas, documentos, e110_json, avisos_json, conteudo, importado_em, importado_por)\r
+    VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)\`);\r
+  const insDoc = db.prepare(\`INSERT INTO sped_documento (arquivo_id, registro, linha, estabelecimento, ind_oper, ind_emit, cod_mod, cod_sit, serie, numero, chave, dt_doc, dt_e_s, vl_doc, vl_bc_icms, vl_icms, vl_ipi, vl_pis, vl_cofins, participante, campos_json, analiticos_json, itens_json)\r
+    VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)\`);\r
+  for (const item of itens) {\r
+    const nomeRel = item.nome;\r
+    if ('erro' in item) { rel.erros++; rel.arquivos.push({ arquivo: nomeRel, situacao: 'erro', mensagem: item.erro }); continue; }\r
+    const bytes = item.bytes;\r
+    const texto = decodificar(bytes);\r
+    if (!pareceSped(texto)) { rel.naoSped++; rel.arquivos.push({ arquivo: nomeRel, situacao: 'nao_sped' }); continue; }\r
+    const sha = createHash('sha256').update(bytes).digest('hex');\r
+    try {\r
+      const s = lerSped(texto);\r
+      const base = { arquivo: nomeRel, tipo: s.tipo, cnpj: s.cnpj, competencia: s.competencia, retificadora: s.retificadora, documentos: s.documentos.length, empresaCadastrada: Boolean(empresa.get(s.cnpj)) };\r
+      if (existe.get(sha)) { rel.jaImportados++; rel.arquivos.push({ ...base, situacao: 'ja_importado' }); continue; }\r
+      db.exec('BEGIN');\r
+      try {\r
+        const r = insArq.run(s.tipo, s.cnpj, s.competencia, s.dtIni, s.dtFin, s.retificadora ? 1 : 0, s.versaoLeiaute, s.nome, basename(nomeRel), item.modificadoEm ?? null, sha,\r
+          s.linhas.length, s.documentos.length, s.e110 ? JSON.stringify(s.e110) : null, JSON.stringify(s.avisos), gzipSync(bytes), new Date().toISOString(), op.usuario ?? null);\r
+        const id = Number(r.lastInsertRowid);\r
+        for (const d of s.documentos) {\r
+          const c = d.campos;\r
+          insDoc.run(id, d.registro, d.linha, d.estabelecimento, c.IND_OPER ?? null, c.IND_EMIT ?? null, c.COD_MOD ?? null, c.COD_SIT ?? null, c.SER ?? null, c.NUM_DOC ?? null,\r
+            (d.registro === 'C100' ? c.CHV_NFE : c.CHV_CTE)?.trim() || null, c.DT_DOC ?? null, (d.registro === 'C100' ? c.DT_E_S : c.DT_A_P) ?? null,\r
+            num(c.VL_DOC), num(c.VL_BC_ICMS), num(c.VL_ICMS), num(c.VL_IPI), num(c.VL_PIS), num(c.VL_COFINS), d.participante, JSON.stringify(c), JSON.stringify(d.analiticos), JSON.stringify(d.itens));\r
+        }\r
+        db.exec('COMMIT');\r
+      } catch (e) { db.exec('ROLLBACK'); throw e; }\r
+      rel.novos++;\r
+      rel.arquivos.push({ ...base, situacao: 'novo' });\r
+    } catch (e) {\r
+      rel.erros++;\r
+      rel.arquivos.push({ arquivo: nomeRel, situacao: 'erro', mensagem: (e as Error).message });\r
+    }\r
+  }\r
+  if (rel.novos > 0 || rel.erros > 0) {\r
+    registrarOperacao(db, { origem: 'sistema', acao: 'sped.importar', alvo, resultado: rel.erros ? 'erro' : 'ok', usuario: op.usuario,\r
+      mensagem: \`\${rel.novos} arquivo(s) SPED gravado(s), \${rel.jaImportados} já importado(s), \${rel.erros} com erro\`, detalhe: rel.arquivos.filter((a) => a.situacao !== 'nao_sped') });\r
+  }\r
+  return rel;\r
+}\r
+\r
+export interface VersaoSped { id: number; tipo: TipoSped; cnpj: string; competencia: string; retificadora: boolean; nomeArquivo: string; modificadoEm: string | null; importadoEm: string; documentos: number }\r
+\r
+/**\r
+ * Versão em uso de um período (tipo + CNPJ + competência): a retificadora, se houver; entre as do mesmo tipo, a de data de arquivo mais\r
+ * recente; empate, a última importada. As outras ficam no banco e aparecem na tela como "outras versões".\r
+ */\r
+export function versoesDoPeriodo(db: DatabaseSync, tipo: TipoSped, cnpj: string, competencia: string): VersaoSped[] {\r
+  return (db.prepare(\`SELECT id, tipo, cnpj, competencia, retificadora, nome_arquivo, modificado_em, importado_em, documentos FROM sped_arquivo\r
+      WHERE tipo = ? AND cnpj = ? AND competencia = ? ORDER BY retificadora DESC, coalesce(modificado_em, '') DESC, id DESC\`).all(tipo, cnpj, competencia) as\r
+      { id: number; tipo: TipoSped; cnpj: string; competencia: string; retificadora: number; nome_arquivo: string; modificado_em: string | null; importado_em: string; documentos: number }[])\r
+    .map((r) => ({ id: r.id, tipo: r.tipo, cnpj: r.cnpj, competencia: r.competencia, retificadora: r.retificadora === 1, nomeArquivo: r.nome_arquivo, modificadoEm: r.modificado_em, importadoEm: r.importado_em, documentos: r.documentos }));\r
+}\r
 `,"../../packages/nucleo/src/sped/leitor.ts":`// Leitor da EFD (SPED Fiscal ICMS/IPI e EFD Contribuições) — etapa S1 do docs/DIAGNOSTICO-MOTOR-AUDITORIA.md.
 //
 // Leiaute conferido campo a campo com os Guias Práticos (lidos de Desktop\\Eauditoria\\rotina\\guias, só leitura):
@@ -15465,817 +15481,828 @@ export function criarRotasDeDados(db: DatabaseSync, opcoes: OpcoesRotas = {}): (
     }\r
   };\r
 }\r
-`,"../../packages/nucleo/src/web/api.ts":`import { verificacoesDoPeriodo } from '../sped/verificacoes.ts';
-import { relatorioSped } from '../sped/excel.ts';
-import { cruzarContribuicoes, cruzarSped } from '../sped/cruzamento.ts';
-import { abrirIndice, buscar, dispositivo, resumoIndice } from '../legislacao/indice.ts';
-import { pesquisar } from '../legislacao/pesquisa.ts';
-import { registrarValidacao, situacaoBiblioteca, validadaParecida } from '../legislacao/biblioteca.ts';
-import { vigenciaDe } from '../legislacao/vigencia.ts';
-import { consultarEnquadramento, type TipoConsulta } from '../enquadramento/consulta.ts';
-import { existsSync, mkdtempSync, readFileSync, rmSync, statSync } from 'node:fs';
-import { tmpdir } from 'node:os';
-import { basename, join } from 'node:path';
-import type { DatabaseSync } from 'node:sqlite';
-import { adicionarAjuste, apurar, revogarAjuste, type NovoAjuste } from '../apuracao/executar.ts';
-import { registrarOperacao } from '../dados/operacoes.ts';
-import { hashDoNucleo, VERSAO_APP } from '../versao.ts';
-import { porDocumento, porOperacao, porParticipante, porProduto } from '../apuracao/visoes.ts';
-import { duimpsSemExtrato, importarDuimpsEmMemoria, importarDuimps } from '../importacao/duimp.ts';
-import { refsDaNota } from '../apuracao/devolucoes.ts';
-import { pendentesDeSchema, validarPendentesDeSchema } from '../dados/schema-pendente.ts';
-import { andamentoAtual, comAndamento as registrandoAndamento } from '../importacao/andamento.ts';
-import { regraVigente, regrasDoTipo } from './consulta-regras.ts';
-import { buscarServico, consultarDuimp, debitoPorCliente, notasSemIbsCbs, errosPorNcm, notasDoCteConsultado, operacoesTriangulares, notasPorCfop, maioresNotas, notasForaDoMes } from './consultas-assistente.ts';
-import { listaDeFechamento } from '../dados/lista-fechamento.ts';
-import { beneficioDoNbs, beneficioDoNcm, classificacaoDoCClassTrib } from './nbs.ts';
-import { resumoDoPainel } from './painel-resumo.ts';
-import { oportunidadesDeCredito } from '../creditos/oportunidades.ts';
-import { operacoesSemelhantes } from '../auditoria/comportamento.ts';
-import { importarComFalhas, importarPasta, importarXmls, lerArquivosParaImportar } from '../importacao/importar.ts';
-import { importarTaxcel, importarTaxcelEmMemoria, importarTaxcelPasta } from '../importacao/taxcel.ts';
-import { importarAjustesCsv, MODELO_AJUSTES_CSV } from '../importacao/ajustes-csv.ts';
-import { simularEmCopia } from '../importacao/simulacao.ts';
-import { ACAO_LEITURA_ENTRADA, importarEntrada, inspecionarEntrada, novosNaEntrada, pastaDeEntrada } from '../importacao/pasta-entrada.ts';
-import { indexarPdfsDeNotas, pdfDaDuimp, pdfDaNota } from '../importacao/pdf-notas.ts';
-import { CATEGORIAS_DOCUMENTO, listarDocumentos } from './documentos.ts';
-import { ctesDaNota, notasDoCte } from './vinculos.ts';
-
-/** PDF de nota maior que isto não é mostrado na janela (um DANFE comum tem menos de 200 KB). */
-const LIMITE_PDF_NOTA = 40 * 1024 * 1024;
-import { converterTabelaOficial, ehTipoTabela, TABELAS_OFICIAIS } from '../importacao/tabelas-oficiais.ts';
-import { importarDados, revogarRegra, validarPorFonte, validarRegra, verificarFonte } from '../regras/repositorio.ts';
-import { conferirFontes, ORIENTACAO, ROTULO_SITUACAO, type ResultadoFonte } from '../regras/conferir-fontes.ts';
-import { conferirTabelas, type ResultadoTabelas } from '../regras/conferir-tabelas.ts';
-import { relatorioFontes } from '../relatorio/fontes.ts';
-import { relatorioTabelas } from '../relatorio/tabelas.ts';
-import { COLUNAS_LINHAS, COLUNAS_SERVICOS, linhasDaApuracao, linhasDeServicosDaApuracao, relatorioApuracao } from '../relatorio/apuracao.ts';
-import { relatorioAuditoria, relatorioCreditos, relatorioNota } from '../relatorio/excel.ts';
-import { exportarTaxcel, OPERACOES_TAXCEL, type OperacaoTaxcel } from '../relatorio/taxcel.ts';
-import { criarRotasDeDados } from './api-dados.ts';
-import { criarRotasPreNota } from './prenota.ts';
-import { compararDeclarada, declaradaAtual, historicoDeclarada, informarDeclarada, type CalculadoParaComparar } from '../dados/declarada.ts';
-import { grauDeRisco, valorEmJogo } from '../auditoria/risco.ts';
-import { documentosAusentes } from './ausentes.ts';
-import { andamentos, chaveOcorrencia, EM_ABERTO, historicoOcorrencia, marcarOcorrencias, reabrirCorrigidasQueReapareceram, type StatusAndamento } from '../dados/ocorrencias.ts';
-import { camposDeCredito, creditoPorNota, resumoTerceiros } from './terceiros.ts';
-import { conferenciasDeServicos, consultarServicos, detalheDoServico, filtroDaConsulta, listaServicos, ROTULO_CATEGORIA } from './servicos.ts';
-import { auditarServicos, validarXsdServicos } from '../auditoria/servicos.ts';
-import { relatorioServicos } from '../relatorio/servicos.ts';
-import { arquivoCsv, gerarCsv } from '../relatorio/csv.ts';
-import { corpoObjeto, ErroDeUso, ok, selecaoLocal, texto, type OpcoesRotas, type Pedido, type Resposta } from './comum.ts';
-
-// API JSON da interface local. Cada rota recebe um pedido já validado pelo servidor (host local, cabeçalho de ação)
-// e devolve JSON ou um arquivo. Erros de uso viram mensagens em português (HTTP 400).
-
-export { ErroDeUso } from './comum.ts';
-export type { OpcoesRotas, Pedido, Resposta } from './comum.ts';
-
-type Linha = Record<string, string | number | null>;
-type NotaLinha = Linha & { erros: number; alertas: number; pendentes: number; corretos: number };
-const pior = (c: { erros: number; alertas: number; pendentes: number; corretos: number }): string | null =>
-  c.erros ? 'ERRO' : c.alertas ? 'ALERTA' : c.pendentes ? 'PENDENTE' : c.corretos ? 'CORRETO' : null;
-function ultimaApuracao(db: DatabaseSync, empresa: string | null, competencia: string | null, id?: number) {
-  if (id !== undefined) return db.prepare('SELECT * FROM apuracao WHERE id = ?').get(id) as Linha | undefined;
-  return db
-    .prepare('SELECT * FROM apuracao WHERE (? IS NULL OR empresa_cnpj = ?) AND (? IS NULL OR competencia = ?) ORDER BY id DESC LIMIT 1')
-    .get(empresa, empresa, competencia, competencia) as Linha | undefined;
-}
-
-/** Execução de auditoria e de créditos que valem para a tela: as da última apuração do filtro. */
-function execucoes(db: DatabaseSync, p: Pedido): { apuracao: Linha | undefined; auditoria: number | null; credito: number | null } {
-  const q = p.query;
-  const idParam = q.get('apuracao');
-  const ap = ultimaApuracao(db, q.get('empresa') || null, q.get('competencia') || null, idParam ? Number(idParam) : undefined);
-  return { apuracao: ap, auditoria: (ap?.execucao_auditoria_id as number | undefined) ?? null, credito: (ap?.execucao_credito_id as number | undefined) ?? null };
-}
-
-function estado(db: DatabaseSync): unknown {
-  const n = (sql: string): number => (db.prepare(sql).get() as { n: number }).n;
-  // Seletor de empresa do topo: as empresas ATIVAS do cadastro, com ou sem notas (uma empresa recém-cadastrada precisa aparecer para ser
-  // escolhida), mais, por segurança, qualquer empresa que tenha notas e não esteja no cadastro.
-  const empresas = db
-    .prepare(\`SELECT cnpj, nome, documentos FROM (
-                SELECT e.cnpj cnpj, e.razao_social nome, (SELECT count(*) FROM documento d WHERE d.empresa_cnpj = e.cnpj) documentos
-                  FROM empresa e WHERE e.ativa = 1
-                UNION ALL
-                SELECT d.empresa_cnpj, (SELECT emit_nome FROM documento x WHERE x.emit_cnpj = d.empresa_cnpj LIMIT 1), count(*)
-                  FROM documento d WHERE d.empresa_cnpj IS NOT NULL AND d.empresa_cnpj NOT IN (SELECT cnpj FROM empresa) GROUP BY d.empresa_cnpj
-              ) ORDER BY documentos DESC, nome, cnpj\`)
-    .all();
-  return {
-    empresas,
-    competencias: (db.prepare('SELECT competencia c FROM documento UNION SELECT competencia FROM documento_servico ORDER BY c DESC').all() as { c: string }[]).map((r) => r.c),
-    apuracoes: db.prepare('SELECT id, empresa_cnpj empresa, competencia, modo, iniciada_em FROM apuracao ORDER BY id DESC LIMIT 30').all(),
-    regras: {
-      validadas: n("SELECT count(*) n FROM regra WHERE status = 'validada'"),
-      rascunho: n("SELECT count(*) n FROM regra WHERE status = 'rascunho'"),
-      provisorias: n("SELECT count(*) n FROM regra WHERE provisoria = 1 AND status <> 'revogada'"),
-      fontesNaoVerificadas: n("SELECT count(*) n FROM fonte_legal WHERE verificada_em IS NULL"),
-    },
-    versaoApp: VERSAO_APP,
-    hashNucleo: hashDoNucleo(),
-    documentos: n('SELECT count(*) n FROM documento'),
-    servicos: n('SELECT count(*) n FROM documento_servico'),
-    duimps: n('SELECT count(*) n FROM duimp'),
-    duimpsFaltando: duimpsSemExtrato(db), // banco todo; o Painel usa a rota filtrada /api/duimp/faltando (empresa e competência) e a importação, os períodos lidos
-  };
-}
-
-function apuracaoCompleta(db: DatabaseSync, p: Pedido): unknown {
-  const { apuracao, auditoria, credito } = execucoes(db, p);
-  if (!apuracao) return { apuracao: null };
-  const id = apuracao.id as number;
-  return {
-    apuracao: { id, empresa: apuracao.empresa_cnpj, competencia: apuracao.competencia, modo: apuracao.modo, iniciadaEm: apuracao.iniciada_em },
-    terceiros: resumoTerceiros(db, apuracao.empresa_cnpj as string, apuracao.competencia as string, credito, auditoria),
-    resumo: JSON.parse(apuracao.resumo_json as string),
-    visoes: {
-      // a visão por documento leva a chave da nota para abrir o detalhe
-      documento: (() => {
-        const chaves = new Map((db.prepare('SELECT id, chave FROM documento').all() as { id: number; chave: string }[]).map((r) => [String(r.id), r.chave]));
-        return porDocumento(db, id).map((v) => ({ ...v, nota: chaves.get(v.chave) ?? null }));
-      })(),
-      produto: porProduto(db, id), participante: porParticipante(db, id), operacao: porOperacao(db, id),
-    },
-    ajustes: db.prepare('SELECT * FROM ajuste_apuracao WHERE empresa_cnpj = ? AND competencia = ? ORDER BY id').all(apuracao.empresa_cnpj as string, apuracao.competencia as string),
-    pendentes: db
-      .prepare(\`SELECT p.tipo, p.motivo, d.numero, d.chave, d.dh_emissao, d.papel FROM apuracao_pendencia p JOIN documento d ON d.id = p.documento_id WHERE p.apuracao_id = ? ORDER BY d.dh_emissao\`)
-      .all(id),
-  };
-}
-
-/**
- * As linhas da apuração para a tela "Detalhe da apuração": as mesmas do Excel (abas LINHAS e SERVICOS_E_FRETES), sem filtro — a tela filtra e agrupa
- * no navegador, como os resumos do Excel. Devolve o cabeçalho de cada tabela na mesma ordem em que o Excel a grava.
- */
-function linhasDaApuracaoParaTela(db: DatabaseSync, p: Pedido): unknown {
-  const { apuracao } = execucoes(db, p);
-  if (!apuracao) return { apuracao: null, notas: [], servicos: [] };
-  const id = apuracao.id as number;
-  return {
-    apuracao: { id, empresa: apuracao.empresa_cnpj, competencia: apuracao.competencia, modo: apuracao.modo, iniciadaEm: apuracao.iniciada_em },
-    colunasNotas: COLUNAS_LINHAS.map((c) => c.nome), colunasServicos: COLUNAS_SERVICOS.map((c) => c.nome),
-    notas: linhasDaApuracao(db, id), servicos: linhasDeServicosDaApuracao(db, id),
-  };
-}
-
-function listaNotas(db: DatabaseSync, p: Pedido): unknown {
-  const q = p.query;
-  const { auditoria } = execucoes(db, p);
-  const termo = (q.get('q') ?? '').trim().toLowerCase();
-  const linhas = db
-    .prepare(
-      \`SELECT d.id, d.chave, d.numero, d.serie, d.dh_emissao, d.papel, d.situacao, d.emit_nome, d.emit_cnpj, d.dest_nome, d.dest_doc, d.nat_op, d.empresa_cnpj, d.competencia, d.origem,
-              (SELECT count(*) FROM item i WHERE i.documento_id = d.id) itens,
-              (SELECT printf('%.2f', coalesce(sum(CAST(i.v_ibs AS REAL)), 0) + coalesce(sum(CAST(i.v_cbs AS REAL)), 0)) FROM item i WHERE i.documento_id = d.id) ibs_cbs,
-              coalesce((SELECT sum(CASE WHEN a.status = 'ERRO' THEN 1 ELSE 0 END) FROM achado a WHERE a.execucao_id = ? AND a.documento_id = d.id), 0) erros,
-              coalesce((SELECT sum(CASE WHEN a.status = 'ALERTA' THEN 1 ELSE 0 END) FROM achado a WHERE a.execucao_id = ? AND a.documento_id = d.id), 0) alertas,
-              coalesce((SELECT sum(CASE WHEN a.status = 'PENDENTE' THEN 1 ELSE 0 END) FROM achado a WHERE a.execucao_id = ? AND a.documento_id = d.id), 0) pendentes,
-              coalesce((SELECT sum(CASE WHEN a.status = 'CORRETO' THEN 1 ELSE 0 END) FROM achado a WHERE a.execucao_id = ? AND a.documento_id = d.id), 0) corretos
-         FROM documento d
-        WHERE (? IS NULL OR d.empresa_cnpj = ?) AND (? IS NULL OR d.competencia = ?) AND (? IS NULL OR d.papel = ?)
-        ORDER BY d.dh_emissao DESC, d.id DESC\`,
-    )
-    .all(auditoria, auditoria, auditoria, auditoria, q.get('empresa') || null, q.get('empresa') || null, q.get('competencia') || null, q.get('competencia') || null, q.get('papel') || null, q.get('papel') || null) as unknown as NotaLinha[];
-  const status = q.get('status') || null;
-  const credito_f = q.get('credito') || null;
-  const limite = Math.max(1, Number(q.get('limite')) || 600);
-  // Crédito de IBS/CBS por nota de entrada (a análise de créditos da mesma apuração): mostra quais notas de terceiros estão com o crédito bloqueado por erro.
-  const { credito } = execucoes(db, p);
-  const creditoDasNotas = creditoPorNota(db, credito, auditoria);
-  const saida = linhas
-    .map((l): NotaLinha & { status: string | null } => ({ ...l, status: pior(l), ...camposDeCredito(creditoDasNotas.get(l.id as number)) }))
-    .filter((l) => !status || l.status === status || (status === 'SEM_CONFERENCIA' && l.status === null))
-    // Filtro de crédito (tela Notas, 03/12/2026): situação do crédito de IBS/CBS da nota de entrada; 'SEM_ANALISE' = entrada ainda sem análise.
-    .filter((l) => !credito_f || (credito_f === 'SEM_ANALISE' ? (l.papel === 'entrada_terceiros' || l.papel === 'entrada_propria') && !l.credito_situacao : l.credito_situacao === credito_f))
-    .filter((l) => !termo || [l.numero, l.chave, l.emit_nome, l.dest_nome, l.nat_op, l.emit_cnpj, l.dest_doc].some((v) => String(v ?? '').toLowerCase().includes(termo)));
-  const contagem: Record<string, number> = { ERRO: 0, ALERTA: 0, PENDENTE: 0, CORRETO: 0, SEM_CONFERENCIA: 0 };
-  for (const l of linhas) contagem[pior(l) ?? 'SEM_CONFERENCIA'] = (contagem[pior(l) ?? 'SEM_CONFERENCIA'] ?? 0) + 1;
-  return {
-    total: linhas.length, filtradas: saida.length, contagem, notas: q.get('todos') === '1' ? saida : saida.slice(0, limite), execucaoAuditoria: auditoria,
-    terceiros: resumoTerceiros(db, q.get('empresa') || null, q.get('competencia') || null, credito, auditoria),
-  };
-}
-
-function detalheNota(db: DatabaseSync, p: Pedido, chave: string): unknown {
-  const d = db.prepare('SELECT * FROM documento WHERE chave = ?').get(chave) as (Linha & { dados_json: string; id: number; empresa_cnpj: string; competencia: string }) | undefined;
-  if (!d) throw new ErroDeUso('documento não encontrado', 404);
-  const ex = execucoes(db, new URLSearchParams(p.query.toString()).has('apuracao') ? p : { ...p, query: new URLSearchParams({ empresa: d.empresa_cnpj, competencia: d.competencia, ...(p.query.get('apuracao') ? { apuracao: p.query.get('apuracao') as string } : {}) }) });
-  const doc = JSON.parse(d.dados_json) as { itens: { nDI: string | null }[] } & Record<string, unknown>;
-  const achados = ex.auditoria
-    ? (db.prepare('SELECT * FROM achado WHERE execucao_id = ? AND documento_id = ? ORDER BY n_item, id').all(ex.auditoria, d.id) as Linha[]).map((a) => ({ ...a, memoria: a.memoria_json ? JSON.parse(a.memoria_json as string) : null, memoria_json: undefined }))
-    : [];
-  const creditos = ex.credito
-    ? (db.prepare('SELECT * FROM credito_item WHERE execucao_id = ? AND documento_id = ? ORDER BY n_item').all(ex.credito, d.id) as Linha[]).map((c) => ({ ...c, condicoes: JSON.parse(c.condicoes_json as string), memoria: c.memoria_json ? JSON.parse(c.memoria_json as string) : null, condicoes_json: undefined, memoria_json: undefined }))
-    : [];
-  const dis = [...new Set(doc.itens.map((i) => i.nDI).filter((x): x is string => !!x))];
-  const declaracoes = dis.map((n) => db.prepare('SELECT dados_json FROM duimp WHERE numero = ?').get(n) as { dados_json: string } | undefined).filter((x): x is { dados_json: string } => !!x).map((x) => JSON.parse(x.dados_json));
-  const { xml_bruto: _x, dados_json: _d, dados_origem: _o, ...cabecalho } = d as Linha & { xml_bruto?: string; dados_origem?: string };
-  void _x; void _d; void _o;
-  // Notas referenciadas no cabeçalho (complementar, ajuste, devolução): a original no banco, com link, ou só a chave quando não foi importada.
-  const buscaRef = db.prepare('SELECT numero, papel FROM documento WHERE chave = ?');
-  const referenciadas = refsDaNota(doc as unknown as { refNFe: string[] }, (d as Linha & { xml_bruto?: string }).xml_bruto ?? null)
-    .map((k) => { const o = buscaRef.get(k) as { numero: string | null; papel: string } | undefined; return { chave: k, numero: o?.numero ?? null, noBanco: Boolean(o) }; });
-  return { documento: cabecalho, dados: doc, achados, creditos, declaracoes, referenciadas, execucaoAuditoria: ex.auditoria, execucaoCredito: ex.credito };
-}
-
-function divergencias(db: DatabaseSync, p: Pedido): unknown {
-  const q = p.query;
-  const { auditoria } = execucoes(db, p);
-  if (!auditoria) return { total: 0, itens: [] };
-  const termo = (q.get('q') ?? '').trim().toLowerCase();
-  const status = q.get('status') || null;
-  const codigo = q.get('codigo') || null;
-  // Origem da nota: 'propria' = emitida pela empresa (saídas e entradas próprias); 'terceiros' = entradas emitidas por terceiros. Sem o parâmetro, todas.
-  const origem = q.get('origem') === 'propria' || q.get('origem') === 'terceiros' ? (q.get('origem') as 'propria' | 'terceiros') : null;
-  const daOrigem = (papel: unknown): boolean => origem === null || (origem === 'terceiros') === (papel === 'entrada_terceiros');
-  const linhas = db
-    .prepare(
-      \`SELECT a.id, a.status, a.codigo, a.regra_ref, a.campo, a.valor_informado, a.valor_esperado, a.diferenca, a.motivo, a.fundamentacao, a.sugestao, a.provisorio, a.n_item,
-              d.numero, d.chave, d.papel, d.emit_cnpj, d.emit_nome, d.dest_nome, d.empresa_cnpj, i.c_prod, i.x_prod,
-              coalesce(i.v_bc, (SELECT sum(CAST(x.v_bc AS REAL)) FROM item x WHERE x.documento_id = a.documento_id)) i_v_bc, coalesce(i.v_ibs, (SELECT sum(CAST(x.v_ibs AS REAL)) FROM item x WHERE x.documento_id = a.documento_id)) i_v_ibs, coalesce(i.v_cbs, (SELECT sum(CAST(x.v_cbs AS REAL)) FROM item x WHERE x.documento_id = a.documento_id)) i_v_cbs
-         FROM achado a JOIN documento d ON d.id = a.documento_id LEFT JOIN item i ON i.documento_id = a.documento_id AND i.n_item = a.n_item
-        WHERE a.execucao_id = ? AND a.status <> 'CORRETO' AND (? IS NULL OR a.status = ?) AND (? IS NULL OR a.codigo = ?)
-        ORDER BY CASE a.status WHEN 'ERRO' THEN 0 WHEN 'ALERTA' THEN 1 ELSE 2 END, d.dh_emissao, d.id, a.n_item\`,
-    )
-    .all(auditoria, status, status, codigo, codigo) as Linha[];
-  // Andamento de cada divergência (dados/ocorrencias.ts): sem marcação, é "pendente".
-  const marcados = andamentos(db, { empresa: q.get('empresa') || null });
-  const comAndamento = linhas.map((l): Linha & { andamento: StatusAndamento; andamento_motivo: string | null } => {
-    const o = marcados.get(chaveOcorrencia({ chave: l.chave as string, n_item: (l.n_item as number | null) ?? 0, codigo: l.codigo as string, campo: l.campo as string }));
-    // Grau de risco (auditoria/risco.ts): valor em jogo × gravidade; só prioriza, não muda nada.
-    const valor = valorEmJogo(l.campo as string, (l.diferenca as string | null) ?? null, { v_bc: l.i_v_bc == null ? null : String(l.i_v_bc), v_ibs: l.i_v_ibs == null ? null : String(l.i_v_ibs), v_cbs: l.i_v_cbs == null ? null : String(l.i_v_cbs) });
-    return { ...l, i_v_bc: null, i_v_ibs: null, i_v_cbs: null, valor_em_jogo: valor.toFixed(2), risco: grauDeRisco(l.status as string, valor), andamento: (o?.status ?? 'pendente') as StatusAndamento, andamento_motivo: o?.motivo ?? null, andamento_por: o?.atualizado_por ?? null, andamento_em: o?.atualizado_em ?? null, andamento_reapareceu: o?.reapareceu === 1 ? 1 : 0 };
-  });
-  const filtroAndamento = q.get('andamento') || '';
-  const doAndamento = (a: StatusAndamento): boolean => !filtroAndamento || (filtroAndamento === 'aberto' ? EM_ABERTO.has(a) : filtroAndamento === 'resolvido' ? !EM_ABERTO.has(a) : a === filtroAndamento);
-  const daOrigemTodas = comAndamento.filter((l) => daOrigem(l.papel));
-  const porAndamento: Record<string, number> = {};
-  for (const l of daOrigemTodas) porAndamento[l.andamento] = (porAndamento[l.andamento] ?? 0) + 1;
-  const filtroRisco = q.get('risco') || '';
-  const porRisco: Record<string, number> = {};
-  for (const l of daOrigemTodas.filter((x) => doAndamento(x.andamento))) porRisco[l.risco as string] = (porRisco[l.risco as string] ?? 0) + 1;
-  const doTipo = daOrigemTodas.filter((l) => doAndamento(l.andamento) && (!filtroRisco || l.risco === filtroRisco));
-  const filtradas = doTipo.filter((l) => !termo || [l.numero, l.emit_nome, l.dest_nome, l.motivo, l.campo, l.x_prod, l.codigo, l.andamento_motivo].some((v) => String(v ?? '').toLowerCase().includes(termo)));
-  const codigos = db.prepare("SELECT a.codigo, a.status, count(*) n FROM achado a JOIN documento d ON d.id = a.documento_id WHERE a.execucao_id = ? AND a.status <> 'CORRETO' AND (? IS NULL OR (? = 'terceiros') = (d.papel = 'entrada_terceiros')) GROUP BY a.codigo, a.status ORDER BY n DESC").all(auditoria, origem, origem);
-  // contagem por origem (sem os filtros de situação e tipo), para os rótulos das abas
-  const porOrigem = db.prepare("SELECT CASE WHEN d.papel = 'entrada_terceiros' THEN 'terceiros' ELSE 'propria' END o, a.status, count(*) n FROM achado a JOIN documento d ON d.id = a.documento_id WHERE a.execucao_id = ? AND a.status <> 'CORRETO' GROUP BY o, a.status").all(auditoria);
-  return { porOrigem, porAndamento, porRisco, total: doTipo.length, totalDaOrigem: daOrigemTodas.length, filtradas: filtradas.length, codigos, itens: q.get('todos') === '1' ? filtradas : filtradas.slice(0, 800) };
-}
-
-function creditos(db: DatabaseSync, p: Pedido): unknown {
-  const q = p.query;
-  const { credito, auditoria } = execucoes(db, p);
-  if (!credito) return { total: 0, itens: [], resumo: null };
-  const termo = (q.get('q') ?? '').trim().toLowerCase();
-  const classe = q.get('classe') || null;
-  const soComErro = q.get('nota') === 'erro';
-  const linhas = (db
-    .prepare(
-      \`SELECT c.id, c.classe, c.regime, c.n_item, c.valor_ibs, c.valor_cbs, c.credito_ibs, c.credito_cbs, c.motivo, c.fundamentacao, c.condicoes_json, c.provisorio,
-              d.numero, d.chave, d.papel, d.emit_cnpj, d.emit_nome, d.dest_nome, d.empresa_cnpj, i.c_prod, i.x_prod, i.ncm, i.cst, i.c_class_trib,
-              coalesce((SELECT count(*) FROM achado a WHERE a.execucao_id = ? AND a.documento_id = d.id AND a.status = 'ERRO'), 0) nota_erros
-         FROM credito_item c JOIN documento d ON d.id = c.documento_id LEFT JOIN item i ON i.documento_id = c.documento_id AND i.n_item = c.n_item
-        WHERE c.execucao_id = ? AND (? IS NULL OR c.classe = ?) ORDER BY c.classe, d.dh_emissao, d.id, c.n_item\`,
-    )
-    .all(auditoria, credito, classe, classe) as Linha[]).filter((l) => !soComErro || Number(l.nota_erros) > 0);
-  const filtradas = linhas
-    .filter((l) => !termo || [l.numero, l.emit_nome, l.x_prod, l.ncm, l.motivo].some((v) => String(v ?? '').toLowerCase().includes(termo)))
-    .map((l) => ({ ...l, condicoes: JSON.parse(l.condicoes_json as string), condicoes_json: undefined }));
-  const exec = db.prepare('SELECT resumo_json, modo, regime_empresa FROM execucao_credito WHERE id = ?').get(credito) as { resumo_json: string; modo: string; regime_empresa: string | null } | undefined;
-  return { total: linhas.length, filtradas: filtradas.length, itens: q.get('todos') === '1' ? filtradas : filtradas.slice(0, 800), resumo: exec ? JSON.parse(exec.resumo_json) : null, modo: exec?.modo ?? null };
-}
-
-function regrasResumo(db: DatabaseSync): unknown {
-  return {
-    porTipo: db.prepare("SELECT tipo, sum(CASE WHEN status='validada' THEN 1 ELSE 0 END) validadas, sum(CASE WHEN status='rascunho' THEN 1 ELSE 0 END) rascunho, sum(CASE WHEN status='revogada' THEN 1 ELSE 0 END) revogadas, sum(provisoria) provisorias FROM regra GROUP BY tipo ORDER BY tipo").all(),
-    fontes: db
-      .prepare(
-        \`SELECT f.id, f.norma, f.dispositivo, f.descricao, f.trecho, f.url, f.versao, f.verificada_em, f.verificada_por,
-                (SELECT count(*) FROM regra_fonte rf JOIN regra r ON r.id = rf.regra_id WHERE rf.fonte_id = f.id AND r.status = 'rascunho') rascunho,
-                (SELECT count(*) FROM regra_fonte rf JOIN regra r ON r.id = rf.regra_id WHERE rf.fonte_id = f.id AND r.status = 'validada') validadas
-           FROM fonte_legal f ORDER BY (f.verificada_em IS NOT NULL), f.id\`,
-      )
-      .all(),
-    provisorias: db.prepare("SELECT id, tipo, chave, vigencia_ini, vigencia_fim, status, observacao FROM regra WHERE provisoria = 1 AND status <> 'revogada' ORDER BY tipo, chave").all(),
-  };
-}
-
-function listaRegras(db: DatabaseSync, q: URLSearchParams): unknown {
-  const termo = (q.get('q') ?? '').trim().toLowerCase();
-  const tipo = q.get('tipo') || null;
-  const status = q.get('status') || null;
-  const linhas = db
-    .prepare(
-      \`SELECT r.id, r.tipo, r.chave, r.valor_json, r.vigencia_ini, r.vigencia_fim, r.status, r.provisoria, r.observacao, r.validada_por, r.validada_em,
-              (SELECT group_concat(rf.fonte_id, ', ') FROM regra_fonte rf WHERE rf.regra_id = r.id) fontes
-         FROM regra r WHERE (? IS NULL OR r.tipo = ?) AND (? IS NULL OR r.status = ?) ORDER BY r.tipo, r.chave, r.vigencia_ini\`,
-    )
-    .all(tipo, tipo, status, status) as Linha[];
-  const f = linhas.filter((l) => !termo || [l.chave, l.valor_json, l.observacao, l.fontes].some((v) => String(v ?? '').toLowerCase().includes(termo)));
-  return { total: linhas.length, filtradas: f.length, regras: f.slice(0, 300) };
-}
-
-async function comArquivoTemporario(gerar: (caminho: string) => Promise<void>, nome: string): Promise<Resposta> {
-  const dir = mkdtempSync(join(tmpdir(), 'apuracao-export-'));
-  try {
-    const caminho = join(dir, nome);
-    await gerar(caminho);
-    return { status: 200, arquivo: { nome, tipo: 'application/vnd.openxmlformats-officedocument.spreadsheetml.sheet', bytes: readFileSync(caminho) } };
-  } finally {
-    rmSync(dir, { recursive: true, force: true });
-  }
-}
-
-export function criarRotas(db: DatabaseSync, opcoes: OpcoesRotas = {}): (p: Pedido) => Promise<Resposta> {
-  const rotasDeDados = criarRotasDeDados(db, opcoes);
-  const rotasPreNota = criarRotasPreNota(db);
-  // Última conferência com os documentos oficiais: guardada só em memória, para o relatório em Excel sair do mesmo resultado que a tela mostra.
-  const conferencia: { fontes?: { resultados: ResultadoFonte[]; pasta: string }; tabelas?: { resultado: ResultadoTabelas; pasta: string } } = {};
-  return async (p) => {
-    const deDados = await rotasDeDados(p);
-    if (deDados) return deDados;
-    const dePreNota = await rotasPreNota(p);
-    if (dePreNota) return dePreNota;
-    const { metodo, caminho, query: q } = p;
-    const leitura = metodo === 'GET';
-
-    if (leitura) {
-      if (caminho === '/api/estado') return ok(estado(db));
-      if (caminho === '/api/apuracao') return ok(apuracaoCompleta(db, p));
-      if (caminho === '/api/apuracao/linhas') return ok(linhasDaApuracaoParaTela(db, p));
-      if (caminho === '/api/notas') return ok(listaNotas(db, p));
-      const m = /^\\/api\\/notas\\/(\\d{44})$/.exec(caminho);
-      if (m) return ok(detalheNota(db, p, m[1] as string));
-      const mx = /^\\/api\\/notas\\/(\\d{44})\\/xml$/.exec(caminho);
-      if (mx) {
-        const r = db.prepare('SELECT xml_bruto, origem FROM documento WHERE chave = ?').get(mx[1] as string) as { xml_bruto: string; origem: string } | undefined;
-        if (!r) throw new ErroDeUso('documento não encontrado', 404);
-        if (r.origem !== 'xml') throw new ErroDeUso('esta nota foi importada de planilha e não tem XML; importe o XML da nota para obtê-lo', 404);
-        return { status: 200, arquivo: { nome: \`\${mx[1] as string}.xml\`, tipo: 'application/xml; charset=utf-8', bytes: new TextEncoder().encode(r.xml_bruto) } };
-      }
-      // PDF da nota (DANFE, DANFSe, DACTE) que está na pasta de entrada, ligado pela chave de acesso (44 dígitos; 50 na NFS-e). Servido para ser mostrado na janela.
-      const mp = /^\\/api\\/documentos\\/(\\d{44}|\\d{50})\\/pdf$/.exec(caminho);
-      if (mp) {
-        if (!opcoes.caminhosLocais) throw new ErroDeUso('o PDF da nota só está disponível no aplicativo de desktop', 403);
-        const arq = pdfDaNota(db, mp[1] as string);
-        if (!arq) throw new ErroDeUso('nenhum PDF desta nota foi encontrado na pasta de entrada', 404);
-        if (statSync(arq).size > LIMITE_PDF_NOTA) throw new ErroDeUso('o PDF desta nota é grande demais para ser mostrado aqui', 413);
-        const bytes = readFileSync(arq);
-        if (bytes.subarray(0, 5).toString('latin1') !== '%PDF-') throw new ErroDeUso('o arquivo encontrado não é um PDF válido', 422);
-        return { status: 200, arquivo: { nome: \`\${mp[1] as string}.pdf\`, tipo: 'application/pdf', bytes, inline: true } };
-      }
-      // Lista única de documentos do período (NF-e, NFS-e, CT-e e DUIMP/DI), com a indicação de quais têm PDF (tela Documentos).
-      if (caminho === '/api/documentos/lista') {
-        const pasta = opcoes.caminhosLocais ? pastaDeEntrada(db, opcoes.pastaEntradaPadrao)?.pasta ?? null : null;
-        return ok({ ...listarDocumentos(db, { empresa: q.get('empresa') || null, competencia: q.get('competencia') || null }, pasta), categorias: CATEGORIAS_DOCUMENTO });
-      }
-      // Vínculo CT-e ↔ NF-e: do CT-e, as NF-e que ele transportou (as importadas, vendas ou compras, e quantas não foram); da NF-e, os CT-e do frete dela.
-      const mv = /^\\/api\\/documentos\\/(\\d{44})\\/vinculos$/.exec(caminho);
-      if (mv) {
-        const chaveDoc = mv[1] as string;
-        const cte = db.prepare("SELECT xml_bruto FROM documento_servico WHERE chave = ? AND tipo = 'cte'").get(chaveDoc) as { xml_bruto: string } | undefined;
-        if (cte) return ok({ tipo: 'CT-e', ...notasDoCte(db, cte.xml_bruto), ctes: [] });
-        if (!db.prepare('SELECT 1 FROM documento WHERE chave = ?').get(chaveDoc)) throw new ErroDeUso('documento não encontrado', 404);
-        return ok({ tipo: 'NF-e', notas: [], semNota: [], ctes: ctesDaNota(db, chaveDoc) });
-      }
-      // PDF do extrato de uma DUIMP/DI: o arquivo de onde ela foi importada, dentro da pasta de entrada.
-      const md = /^\\/api\\/duimp\\/([A-Za-z0-9]{3,40})\\/pdf$/.exec(caminho);
-      if (md) {
-        if (!opcoes.caminhosLocais) throw new ErroDeUso('o PDF da declaração só está disponível no aplicativo de desktop', 403);
-        const pasta = pastaDeEntrada(db, opcoes.pastaEntradaPadrao);
-        const arq = pasta ? pdfDaDuimp(db, md[1] as string, pasta.pasta) : null;
-        if (!arq) throw new ErroDeUso('o PDF desta declaração não foi encontrado na pasta de entrada', 404);
-        if (statSync(arq).size > LIMITE_PDF_NOTA) throw new ErroDeUso('o PDF desta declaração é grande demais para ser mostrado aqui', 413);
-        const bytes = readFileSync(arq);
-        if (bytes.subarray(0, 5).toString('latin1') !== '%PDF-') throw new ErroDeUso('o arquivo encontrado não é um PDF válido', 422);
-        return { status: 200, arquivo: { nome: \`\${md[1] as string}.pdf\`, tipo: 'application/pdf', bytes, inline: true } };
-      }
-      if (caminho === '/api/servicos') return ok(listaServicos(db, q));
-      if (caminho === '/api/servicos/conferencias') return ok(conferenciasDeServicos(db, q));
-      if (caminho === '/api/exportar/servicos.csv') {
-        const linhas = consultarServicos(db, filtroDaConsulta(q));
-        const dados = linhas.map((l) => ({ l, d: detalheDoServico(l) }));
-        return { status: 200, arquivo: arquivoCsv('servicos.csv', gerarCsv([
-          { titulo: 'documento', valor: ({ l }) => (l.tipo === 'nfse' ? 'NFS-e' : 'CT-e') }, { titulo: 'papel_da_empresa', valor: ({ l }) => ROTULO_CATEGORIA[\`\${l.tipo}-\${l.papel}\`] ?? l.papel },
-          { titulo: 'numero', valor: ({ l }) => l.numero }, { titulo: 'serie', valor: ({ l }) => l.serie }, { titulo: 'emissao', valor: ({ l }) => l.dh_emissao }, { titulo: 'competencia', valor: ({ l }) => l.competencia },
-          { titulo: 'situacao', valor: ({ l }) => l.situacao }, { titulo: 'emitente', valor: ({ l }) => l.emit_nome }, { titulo: 'cnpj_emitente', valor: ({ l }) => l.emit_doc },
-          { titulo: 'tomador', valor: ({ l }) => l.tomador_nome }, { titulo: 'cnpj_tomador', valor: ({ l }) => l.tomador_doc },
-          { titulo: 'valor', valor: ({ l }) => l.valor_servico, tipo: 'moeda' }, { titulo: 'base_ibs_cbs', valor: ({ l }) => l.v_bc, tipo: 'moeda' },
-          { titulo: 'ibs', valor: ({ l }) => l.v_ibs, tipo: 'moeda' }, { titulo: 'cbs', valor: ({ l }) => l.v_cbs, tipo: 'moeda' },
-          { titulo: 'cst', valor: ({ l }) => l.cst }, { titulo: 'cclasstrib', valor: ({ l }) => l.c_class_trib },
-          { titulo: 'indicador_operacao', valor: ({ d }) => d.detalhe.cIndOp }, { titulo: 'cfop', valor: ({ d }) => d.detalhe.CFOP }, { titulo: 'c_stat', valor: ({ l }) => l.c_stat },
-          { titulo: 'ambiente', valor: ({ l }) => l.tp_amb }, { titulo: 'chave', valor: ({ l }) => l.chave },
-        ], dados)) };
-      }
-      if (caminho === '/api/exportar/servicos.xlsx') {
-        const f = filtroDaConsulta(q);
-        const nome = \`Servicos-e-fretes-\${f.competencia ?? 'todas'}.xlsx\`;
-        try {
-          return await comArquivoTemporario((c) => relatorioServicos(db, c, f).then(() => undefined), nome);
-        } catch (e) {
-          if (e instanceof Error && e.message.startsWith('nenhuma NFS-e')) throw new ErroDeUso(e.message, 404);
-          throw e;
-        }
-      }
-      if (caminho === '/api/divergencias') return ok(divergencias(db, p));
-      if (caminho === '/api/andamento') return ok(andamentoAtual());
-      if (caminho === '/api/schema/pendentes') return ok(pendentesDeSchema(db));
-      if (caminho === '/api/comportamento') return ok({ itens: operacoesSemelhantes(db, q.get('empresa') ?? '', q.get('competencia') ?? '') });
-      if (caminho === '/api/ausentes') return ok({ itens: documentosAusentes(db, q.get('empresa') ?? '', q.get('competencia') ?? '') });
-      if (caminho === '/api/declarada') {
-        // Apuração declarada × calculada: a informação vigente, o histórico e a comparação com a última apuração do programa (dados/declarada.ts).
-        const empresa = q.get('empresa') ?? ''; const competencia = q.get('competencia') ?? '';
-        const atual = declaradaAtual(db, empresa, competencia);
-        const ap = db.prepare('SELECT id, modo, iniciada_em, resumo_json FROM apuracao WHERE empresa_cnpj = ? AND competencia = ? AND resumo_json IS NOT NULL ORDER BY id DESC LIMIT 1').get(empresa, competencia) as { id: number; modo: string; iniciada_em: string; resumo_json: string } | undefined;
-        const comparacao = atual && ap ? compararDeclarada(atual, JSON.parse(ap.resumo_json) as CalculadoParaComparar) : null;
-        return ok({ atual, historico: historicoDeclarada(db, empresa, competencia), apuracao: ap ? { id: ap.id, modo: ap.modo, iniciadaEm: ap.iniciada_em } : null, comparacao });
-      }
-      if (caminho === '/api/ocorrencias/historico') return ok({ historico: historicoOcorrencia(db, { chave: q.get('chave') ?? '', nItem: Number(q.get('n_item') ?? 0), codigo: q.get('codigo') ?? '', campo: q.get('campo') ?? '' }) });
-      if (caminho === '/api/creditos') return ok(creditos(db, p));
-      if (caminho === '/api/competencias/lista-fechamento') return ok(listaDeFechamento(db, q.get('empresa') ?? '', q.get('competencia') ?? '')); // assistente: o que falta para fechar
-      if (caminho === '/api/regras/vigente') return ok(regraVigente(db, q.get('tipo') ?? '', q.get('chave') ?? '', q.get('data') || undefined)); // assistente (web/consulta-regras.ts)
-      if (caminho === '/api/regras/do-tipo') return ok(regrasDoTipo(db, q.get('tipo') ?? '', q.get('data') || undefined));
-      if (caminho === '/api/duimp/faltando') { // DI/DUIMP sem extrato só da empresa e da competência pedidas (Painel, 01/12/2026)
-        const emp = q.get('empresa'); const comp = q.get('competencia');
-        return ok({ itens: emp && comp ? duimpsSemExtrato(db, [{ empresa: emp, competencia: comp }]) : [] });
-      }
-      if (caminho === '/api/assistente/servico') return ok(buscarServico(db, q.get('q') ?? '')); // "qual cClassTrib usar para <serviço>?"
-      if (caminho === '/api/assistente/debito-por-cliente') return ok(debitoPorCliente(db, q.get('empresa') ?? '', q.get('competencia') ?? '')); // "quais clientes geraram mais débito?"
-      if (caminho === '/api/assistente/sem-ibscbs') return ok(notasSemIbsCbs(db, q.get('empresa') ?? '', q.get('competencia') ?? '')); // "quais notas vieram sem IBS/CBS?"
-      if (caminho.startsWith('/api/assistente/')) {
-        const emp = q.get('empresa') ?? ''; const comp = q.get('competencia') ?? '';
-        if (caminho === '/api/assistente/cte') return ok(notasDoCteConsultado(db, emp, q.get('n') ?? '')); // "qual nota está no CT-e x?"
-        if (caminho === '/api/assistente/triangular') return ok(operacoesTriangulares(db, emp, comp, q.get('nota') || undefined)); // operação triangular
-        if (caminho === '/api/assistente/por-cfop') return ok(notasPorCfop(db, emp, comp, q.get('cfop') || undefined)); // notas por CFOP
-        if (caminho === '/api/assistente/maiores') return ok(maioresNotas(db, emp, comp)); // maiores notas do mês
-        if (caminho === '/api/assistente/fora-do-mes') return ok(notasForaDoMes(db, emp, comp)); // notas com data em outro mês
-      }
-      if (caminho === '/api/assistente/erros-por-ncm') return ok(errosPorNcm(db, execucoes(db, p).auditoria)); // "quais NCM concentram mais erros?"
-      const mDi = /^\\/api\\/assistente\\/duimp\\/([0-9A-Za-z./-]+)$/.exec(caminho);
-      if (mDi) return ok(consultarDuimp(db, mDi[1] as string));
-      const mCls = /^\\/api\\/cclasstrib\\/(\\d{1,6})$/.exec(caminho);
-      if (mCls) return ok(classificacaoDoCClassTrib(db, mCls[1] as string)); // assistente: base legal do cClassTrib (web/nbs.ts)
-      const mNcm = /^\\/api\\/ncm\\/([\\d.]+)$/.exec(caminho);
-      if (mNcm) return ok(beneficioDoNcm(db, mNcm[1] as string)); // assistente: "o NCM x tem redução?" (web/nbs.ts)
-      const mNbs = /^\\/api\\/nbs\\/([\\d.]+)$/.exec(caminho);
-      if (mNbs) return ok(beneficioDoNbs(db, mNbs[1] as string)); // assistente: "o NBS x tem redução?" (web/nbs.ts)
-      if (caminho === '/api/painel/resumo') {
-        // Visão geral do topo do Painel (web/painel-resumo.ts): só lê, da apuração vigente do período.
-        const { apuracao, auditoria } = execucoes(db, p);
-        if (!apuracao) return ok(null);
-        return ok(resumoDoPainel(db, String(apuracao.empresa_cnpj), String(apuracao.competencia), { auditoria, servicos: (apuracao.execucao_servico_id as number | undefined) ?? null }));
-      }
-      if (caminho === '/api/creditos/oportunidades') {
-        // O que falta para liberar os créditos retidos (creditos/oportunidades.ts): só lê a análise da apuração.
-        const { apuracao, auditoria, credito } = execucoes(db, p);
-        return ok(credito ? oportunidadesDeCredito(db, { credito, auditoria, servicos: (apuracao?.execucao_servico_id as number | undefined) ?? null }) : null);
-      }
-      if (caminho === '/api/modelos/ajustes.csv') return { status: 200, arquivo: { nome: 'modelo-ajustes.csv', tipo: 'text/csv; charset=utf-8', bytes: new TextEncoder().encode(\`﻿\${MODELO_AJUSTES_CSV}\`) } };
-      if (caminho === '/api/entrada/novos') return ok(opcoes.caminhosLocais ? novosNaEntrada(db, opcoes.pastaEntradaPadrao) : null);
-      if (caminho === '/api/entrada') {
-        if (!opcoes.caminhosLocais) throw new ErroDeUso('a pasta de entrada só está disponível no aplicativo de desktop', 403);
-        const info = inspecionarEntrada(db, opcoes.pastaEntradaPadrao);
-        if (!info) throw new ErroDeUso('a pasta de entrada não está definida: escolha uma em Configurações');
-        return ok(info);
-      }
-      // SPED (etapa S2): cruzamento EFD ICMS/IPI × XML da empresa e competência; arquivo = versão escolhida (opcional).
-      if (caminho === '/api/sped/verificacoes') return ok(verificacoesDoPeriodo(db, q.get('empresa') ?? '', q.get('competencia') ?? '', q.get('efd') === 'contribuicoes' ? 'contribuicoes' : 'icms_ipi', Number(q.get('arquivo')) || undefined)); // etapa S4
-      if (caminho === '/api/sped/cruzamento') return ok((q.get('efd') === 'contribuicoes' ? cruzarContribuicoes : cruzarSped)(db, q.get('empresa') ?? '', q.get('competencia') ?? '', Number(q.get('arquivo')) || undefined));
-      // Índice da legislação (legislacao/indice.ts): arquivo à parte, só leitura; sem índice, a resposta diz que não está disponível.
-      if (caminho === '/api/legislacao/resumo') return ok(resumoIndice(abrirIndice()));
-      if (caminho === '/api/legislacao/buscar') { const ix = abrirIndice(); const tipo = q.get('tipo'); return ok(ix ? buscar(ix, q.get('q') ?? '', { pasta: q.get('pasta') || undefined, tipo: tipo === 'lei' || tipo === 'texto' || tipo === 'tabela' ? tipo : undefined, limite: Number(q.get('limite')) || 50 }) : { disponivel: false, total: 0, itens: [] }); }
-      if (caminho === '/api/legislacao/pesquisar') { // Fase 1: pesquisa em etapas; com a pergunta validada parecida da biblioteca, quando houver
-        const ix = abrirIndice();
-        if (!ix) return ok({ disponivel: false });
-        const r = pesquisar(ix, q.get('q') ?? '', { limite: Number(q.get('limite')) || 8 });
-        const v = validadaParecida(situacaoBiblioteca(ix, db), q.get('q') ?? '', r.achados);
-        return ok({ ...r, biblioteca: v ? { pergunta: v.pergunta, validadaPor: v.validadaPor, validadaEm: v.validadaEm } : null });
-      }
-      if (caminho === '/api/enquadramento') { // Consulta de enquadramento (E2): código ↔ tratamento e atividade → enquadramento, só fonte real
-        return ok(consultarEnquadramento(db, abrirIndice(), { tipo: (q.get('tipo') ?? '') as TipoConsulta | '', tributo: q.get('tributo') ?? '', texto: q.get('texto') ?? '', codigo: q.get('codigo') ?? '', data: q.get('data') ?? '' }));
-      }
-      if (caminho === '/api/biblioteca') { // biblioteca automática: perguntas do índice + situação (gerada, validada, pendente)
-        const ix = abrirIndice();
-        if (!ix) return ok({ disponivel: false, itens: [] });
-        const geradaEm = (ix.prepare("SELECT valor FROM meta WHERE chave = 'biblioteca_gerada_em'").get() as { valor: string } | undefined)?.valor ?? null;
-        const itens = situacaoBiblioteca(ix, db).map((i) => { const f = i.fontes[0] ?? ''; const k = f.slice(0, f.lastIndexOf(':')); return { ...i, vigencia: vigenciaDe(ix, { id: i.origemId, chaveNorma: k, artigo: f.slice(f.lastIndexOf(':') + 1), rotulo: i.origemRotulo }).resumo }; });
-        return ok({ geradaEm, itens });
-      }
-      if (caminho === '/api/legislacao/dispositivo') { const ix = abrirIndice(); const d = ix ? dispositivo(ix, Number(q.get('id'))) : null; if (!d) throw new ErroDeUso('dispositivo não encontrado no índice da legislação', 404); return ok(d); }
-      if (caminho === '/api/regras/resumo') return ok(regrasResumo(db));
-      if (caminho === '/api/regras') return ok(listaRegras(db, q));
-      if (caminho === '/api/ajustes') {
-        return ok(db.prepare('SELECT * FROM ajuste_apuracao WHERE (? IS NULL OR empresa_cnpj = ?) AND (? IS NULL OR competencia = ?) ORDER BY id DESC').all(q.get('empresa') || null, q.get('empresa') || null, q.get('competencia') || null, q.get('competencia') || null));
-      }
-      // Exportações CSV das listagens (todas as linhas do filtro, sem o limite de tela)
-      if (['/api/exportar/notas.csv', '/api/exportar/divergencias.csv', '/api/exportar/creditos.csv'].includes(caminho)) {
-        const todos: Pedido = { ...p, query: new URLSearchParams([...q.entries(), ['todos', '1']]) };
-        const { auditoria, credito } = execucoes(db, p);
-        if (caminho === '/api/exportar/notas.csv') {
-          const r = listaNotas(db, todos) as { notas: (NotaLinha & { status: string | null })[] };
-          return { status: 200, arquivo: arquivoCsv('notas.csv', gerarCsv([
-            { titulo: 'numero', valor: (n) => n.numero }, { titulo: 'serie', valor: (n) => n.serie }, { titulo: 'emissao', valor: (n) => n.dh_emissao }, { titulo: 'operacao', valor: (n) => n.papel },
-            { titulo: 'situacao_da_nota', valor: (n) => n.situacao }, { titulo: 'conferencia', valor: (n) => n.status ?? 'SEM_CONFERENCIA' },
-            { titulo: 'fornecedor_cliente', valor: (n) => (n.emit_cnpj === n.empresa_cnpj ? n.dest_nome : n.emit_nome) }, { titulo: 'natureza_da_operacao', valor: (n) => n.nat_op },
-            { titulo: 'itens', valor: (n) => n.itens }, { titulo: 'erros', valor: (n) => n.erros }, { titulo: 'alertas', valor: (n) => n.alertas }, { titulo: 'pendentes', valor: (n) => n.pendentes }, { titulo: 'chave', valor: (n) => n.chave },
-            { titulo: 'nota_de_terceiros', valor: (n) => (n.papel === 'entrada_terceiros' ? 'sim' : 'nao') },
-            { titulo: 'credito_situacao', valor: (n) => n.credito_situacao },
-            { titulo: 'ibs_destacado', valor: (n) => n.ibs_destacado, tipo: 'moeda' }, { titulo: 'ibs_creditado', valor: (n) => n.ibs_creditado, tipo: 'moeda' }, { titulo: 'ibs_sem_credito', valor: (n) => n.ibs_sem_credito, tipo: 'moeda' },
-            { titulo: 'cbs_destacada', valor: (n) => n.cbs_destacada, tipo: 'moeda' }, { titulo: 'cbs_creditada', valor: (n) => n.cbs_creditada, tipo: 'moeda' }, { titulo: 'cbs_sem_credito', valor: (n) => n.cbs_sem_credito, tipo: 'moeda' },
-          ], r.notas)) };
-        }
-        if (caminho === '/api/exportar/divergencias.csv') {
-          const r = divergencias(db, todos) as { itens: Linha[] };
-          if (!auditoria) throw new ErroDeUso('execute a apuração antes de exportar');
-          return { status: 200, arquivo: arquivoCsv('divergencias.csv', gerarCsv([
-            { titulo: 'situacao', valor: (a) => a.status }, { titulo: 'nf', valor: (a) => a.numero }, { titulo: 'fornecedor_cliente', valor: (a) => (a.emit_cnpj === a.empresa_cnpj ? a.dest_nome : a.emit_nome) },
-            { titulo: 'item', valor: (a) => a.n_item }, { titulo: 'produto', valor: (a) => a.x_prod }, { titulo: 'campo', valor: (a) => a.campo },
-            { titulo: 'valor_informado', valor: (a) => a.valor_informado, tipo: 'moeda' }, { titulo: 'valor_esperado', valor: (a) => a.valor_esperado, tipo: 'moeda' }, { titulo: 'diferenca', valor: (a) => a.diferenca, tipo: 'moeda' },
-            { titulo: 'tipo', valor: (a) => a.codigo }, { titulo: 'motivo', valor: (a) => a.motivo }, { titulo: 'fundamentacao', valor: (a) => a.fundamentacao }, { titulo: 'sugestao', valor: (a) => a.sugestao },
-            { titulo: 'regra', valor: (a) => a.regra_ref }, { titulo: 'chave', valor: (a) => a.chave },
-          ], r.itens)) };
-        }
-        const r = creditos(db, todos) as { itens: (Linha & { condicoes: string[] })[] };
-        if (!credito) throw new ErroDeUso('execute a apuração antes de exportar');
-        return { status: 200, arquivo: arquivoCsv('creditos.csv', gerarCsv([
-          { titulo: 'classe', valor: (c) => c.classe }, { titulo: 'nf', valor: (c) => c.numero }, { titulo: 'fornecedor', valor: (c) => (c.emit_cnpj === c.empresa_cnpj ? c.dest_nome : c.emit_nome) },
-          { titulo: 'item', valor: (c) => c.n_item }, { titulo: 'produto', valor: (c) => c.x_prod }, { titulo: 'ncm', valor: (c) => c.ncm },
-          { titulo: 'ibs_destacado', valor: (c) => c.valor_ibs, tipo: 'moeda' }, { titulo: 'cbs_destacada', valor: (c) => c.valor_cbs, tipo: 'moeda' },
-          { titulo: 'credito_ibs', valor: (c) => c.credito_ibs, tipo: 'moeda' }, { titulo: 'credito_cbs', valor: (c) => c.credito_cbs, tipo: 'moeda' },
-          { titulo: 'motivo', valor: (c) => c.motivo }, { titulo: 'condicoes', valor: (c) => c.condicoes.join(' | ') }, { titulo: 'fundamentacao', valor: (c) => c.fundamentacao },
-          { titulo: 'regime', valor: (c) => c.regime }, { titulo: 'chave', valor: (c) => c.chave },
-          { titulo: 'nota_de_terceiros', valor: (c) => (c.papel === 'entrada_terceiros' ? 'sim' : 'nao') }, { titulo: 'erros_na_nota', valor: (c) => c.nota_erros },
-        ], r.itens)) };
-      }
-      // Exportações em Excel
-      if (caminho === '/api/exportar/taxcel.xlsx') {
-        const chave = q.get('chave') || '';
-        if (chave && !/^\\d{44}$/.test(chave)) throw new ErroDeUso('chave de acesso inválida');
-        const empresa = q.get('empresa') || undefined;
-        const competencia = q.get('competencia') || undefined;
-        const operacao = q.get('operacao') || undefined;
-        if (operacao && !(OPERACOES_TAXCEL as readonly string[]).includes(operacao)) throw new ErroDeUso('operação inválida: use saidas, entradas ou separadas');
-        const rotuloOperacao = operacao === 'saidas' ? 'Saidas-' : operacao === 'entradas' ? 'Entradas-' : operacao === 'separadas' ? 'Entradas-e-Saidas-' : '';
-        const nome = chave ? \`Taxcel-NF\${chave.slice(25, 34)}.xlsx\` : \`Taxcel-\${rotuloOperacao}\${competencia ?? 'todas'}.xlsx\`;
-        try {
-          return await comArquivoTemporario((c) => exportarTaxcel(db, c, { empresa, competencia, chaves: chave ? [chave] : undefined, operacao: operacao as OperacaoTaxcel | undefined }).then(() => undefined), nome);
-        } catch (e) {
-          if (e instanceof Error && e.message.startsWith('nenhuma nota')) throw new ErroDeUso(e.message, 404);
-          throw e;
-        }
-      }
-      const { apuracao, auditoria, credito } = execucoes(db, p);
-      if (caminho === '/api/exportar/apuracao.xlsx') {
-        if (!apuracao) throw new ErroDeUso('execute a apuração antes de exportar');
-        return comArquivoTemporario((c) => relatorioApuracao(db, c, apuracao.id as number), \`Apuracao-\${apuracao.competencia}.xlsx\`);
-      }
-      if (caminho === '/api/exportar/auditoria.xlsx') {
-        if (!auditoria) throw new ErroDeUso('execute a apuração antes de exportar');
-        return comArquivoTemporario((c) => relatorioAuditoria(db, c, auditoria), \`Auditoria-\${apuracao?.competencia ?? ''}.xlsx\`);
-      }
-      if (caminho === '/api/exportar/sped.xlsx') return comArquivoTemporario((c) => relatorioSped(db, q.get('empresa') ?? '', q.get('competencia') ?? '', c, Number(q.get('arquivo')) || undefined, q.get('efd') === 'contribuicoes' ? 'contribuicoes' : 'icms_ipi'), \`SPED-x-XML-\${q.get('competencia') ?? ''}.xlsx\`);
-      if (caminho === '/api/exportar/creditos.xlsx') {
-        if (!credito) throw new ErroDeUso('execute a apuração antes de exportar');
-        return comArquivoTemporario((c) => relatorioCreditos(db, c, credito), \`Creditos-\${apuracao?.competencia ?? ''}.xlsx\`);
-      }
-      if (caminho === '/api/exportar/conferencia-fontes.xlsx') {
-        const c = conferencia.fontes;
-        if (!c) throw new ErroDeUso('faça a conferência das fontes antes de exportar');
-        return comArquivoTemporario((arq) => relatorioFontes(c.resultados, arq, c.pasta), 'Conferencia-das-fontes.xlsx');
-      }
-      if (caminho === '/api/exportar/conferencia-tabelas.xlsx') {
-        const c = conferencia.tabelas;
-        if (!c) throw new ErroDeUso('faça a conferência das tabelas antes de exportar');
-        return comArquivoTemporario((arq) => relatorioTabelas(c.resultado, arq, c.pasta), 'Conferencia-das-tabelas.xlsx');
-      }
-      const mn = /^\\/api\\/exportar\\/nota\\/(\\d{44})\\.xlsx$/.exec(caminho);
-      if (mn) {
-        if (!auditoria) throw new ErroDeUso('execute a apuração antes de exportar');
-        return comArquivoTemporario((c) => relatorioNota(db, mn[1] as string, c, auditoria), \`Nota-\${(mn[1] as string).slice(25, 34)}.xlsx\`);
-      }
-      throw new ErroDeUso('rota não encontrada', 404);
-    }
-
-    if (metodo !== 'POST') throw new ErroDeUso('método não suportado', 405);
-    const corpo = corpoObjeto(p);
-
-    // Conferências com os documentos oficiais: só leem (PDFs e planilhas da pasta escolhida no diálogo nativo) e nada mudam no banco,
-    // por isso ficam fora do registro de operações. Não verificam nem validam nada.
-    if (caminho === '/api/regras/conferir-fontes' || caminho === '/api/regras/conferir-tabelas') {
-      const sel = selecaoLocal(corpo, Boolean(opcoes.caminhosLocais));
-      if (sel.modo !== 'pasta') throw new ErroDeUso('escolha a pasta onde estão os documentos oficiais (PDFs e planilhas)');
-      const pasta = sel.caminhos[0] as string;
-      if (caminho === '/api/regras/conferir-fontes') {
-        const resultados = await conferirFontes(db, { pasta });
-        conferencia.fontes = { resultados, pasta };
-        const porSituacao: Record<string, number> = {};
-        for (const r of resultados) porSituacao[r.situacao] = (porSituacao[r.situacao] ?? 0) + 1;
-        return ok({ porSituacao, resultados: resultados.map((r) => ({ ...r, rotulo: ROTULO_SITUACAO[r.situacao], orientacao: ORIENTACAO[r.situacao] })) });
-      }
-      const resultado = await conferirTabelas(db, { pasta });
-      conferencia.tabelas = { resultado, pasta };
-      return ok({ ...resultado, rotulosSituacao: ROTULO_SITUACAO });
-    }
-
-    // Validação da biblioteca automática: só o responsável, só inclusões (o histórico fica).
-    if (caminho === '/api/biblioteca/validar') {
-      const ix = abrirIndice();
-      if (!ix) throw new ErroDeUso('o índice da legislação não está disponível', 409);
-      const situacao = texto(corpo, 'situacao');
-      if (situacao !== 'validada' && situacao !== 'pendente') throw new ErroDeUso('situação deve ser "validada" ou "pendente"');
-      try { return ok({ id: registrarValidacao(ix, db, { chave: texto(corpo, 'chave'), situacao, responsavel: texto(corpo, 'responsavel'), observacao: texto(corpo, 'observacao', false) || null }) }); }
-      catch (e) { throw new ErroDeUso((e as Error).message); }
-    }
-
-    // Avaliação da resposta do assistente (Fase 2): tabela só de inclusões, fora do registro de operações (não muda dados fiscais).
-    if (caminho === '/api/assistente/avaliacao') {
-      const avaliacao = texto(corpo, 'avaliacao');
-      if (avaliacao !== 'util' && avaliacao !== 'incompleta') throw new ErroDeUso('avaliação deve ser "util" ou "incompleta"');
-      const grau = texto(corpo, 'grau', false) || null;
-      if (grau && !['completa', 'parcial', 'insuficiente', 'divergente'].includes(grau)) throw new ErroDeUso('grau inválido');
-      const pergunta = texto(corpo, 'pergunta').slice(0, 500);
-      const r = db.prepare('INSERT INTO assistente_avaliacao (pergunta, avaliacao, grau, dispositivos, comentario) VALUES (?, ?, ?, ?, ?)')
-        .run(pergunta, avaliacao, grau, (texto(corpo, 'dispositivos', false) || '').slice(0, 2000) || null, (texto(corpo, 'comentario', false) || '').slice(0, 1000) || null);
-      return ok({ id: Number(r.lastInsertRowid) });
-    }
-
-    const executar = async (): Promise<Resposta> => {
-    switch (caminho) {
-      case '/api/apurar': {
-        // O schema das NFS-e e dos CT-e é validado antes (assíncrono); a apuração em si é síncrona.
-        await validarXsdServicos(db, { empresa: texto(corpo, 'empresa', false) || undefined, competencia: texto(corpo, 'competencia', false) || undefined });
-        const r = apurar(db, {
-          empresa: texto(corpo, 'empresa', false) || undefined, competencia: texto(corpo, 'competencia', false) || undefined, aceitarRascunho: corpo.rascunho === true,
-          saldoAnteriorIbs: texto(corpo, 'saldoAnteriorIbs', false) || undefined, saldoAnteriorCbs: texto(corpo, 'saldoAnteriorCbs', false) || undefined,
-        });
-        return ok(r);
-      }
-      case '/api/schema/validar-pendentes':
-        // Documentos que nunca passaram pelo schema (dados/schema-pendente.ts): só grava o resultado da validação; os achados vêm na próxima conferência.
-        return ok(await validarPendentesDeSchema(db));
-      case '/api/servicos/conferir': {
-        // Conferência dos valores das NFS-e e dos CT-e: só grava a execução e os achados; não mexe nas notas, nos créditos nem na apuração.
-        const r = await auditarServicos(db, { empresa: texto(corpo, 'empresa', false) || undefined, competencia: texto(corpo, 'competencia', false) || undefined, aceitarRascunho: corpo.rascunho === true });
-        reabrirCorrigidasQueReapareceram(db, null, null, r.execucaoId); // andamento: "corrigido" que reaparece volta para pendente
-        return ok(r);
-      }
-      case '/api/importar/xml': {
-        const arq = corpo.arquivos;
-        if (!Array.isArray(arq) || arq.length === 0) throw new ErroDeUso('envie ao menos um arquivo');
-        const itens = arq.map((a) => {
-          const o = a as Record<string, unknown>;
-          return { nome: String(o.nome ?? 'arquivo.xml'), xml: String(o.conteudo ?? '') };
-        });
-        return ok(await importarXmls(db, itens, { empresa: texto(corpo, 'empresa', false) || undefined, modoEmpresas: 'por-nota' }));
-      }
-      case '/api/importar/taxcel': {
-        const arq = corpo.arquivos;
-        if (!Array.isArray(arq) || arq.length === 0) throw new ErroDeUso('envie ao menos uma planilha');
-        if (corpo.confirmoAutorizadas !== true) throw new ErroDeUso('confirme que as notas da planilha são autorizadas e não canceladas');
-        const itens = arq.map((a) => {
-          const o = a as Record<string, unknown>;
-          return { nome: String(o.nome ?? 'planilha.xlsx'), bytes: new Uint8Array(Buffer.from(String(o.base64 ?? ''), 'base64')) };
-        });
-        return ok(await importarTaxcelEmMemoria(db, itens, { empresa: texto(corpo, 'empresa', false) || undefined, confirmadoPor: texto(corpo, 'por'), modoEmpresas: 'por-nota' }));
-      }
-      case '/api/importar/pasta':
-        return ok(await importarPasta(db, texto(corpo, 'pasta'), { empresa: texto(corpo, 'empresa', false) || undefined, modoEmpresas: 'por-nota' }));
-      case '/api/duimp/upload': {
-        const arq = corpo.arquivos;
-        if (!Array.isArray(arq) || arq.length === 0) throw new ErroDeUso('envie ao menos um arquivo');
-        const itens = arq.map((a) => {
-          const o = a as Record<string, unknown>;
-          return { nome: String(o.nome ?? 'arquivo.pdf'), bytes: new Uint8Array(Buffer.from(String(o.base64 ?? ''), 'base64')) };
-        });
-        return ok(await importarDuimpsEmMemoria(db, itens));
-      }
-      case '/api/pdfs/indexar': {
-        if (!opcoes.caminhosLocais) throw new ErroDeUso('a pasta de entrada só está disponível no aplicativo de desktop', 403);
-        const p = pastaDeEntrada(db, opcoes.pastaEntradaPadrao);
-        if (!p) throw new ErroDeUso('a pasta de entrada não está definida: escolha uma em Configurações');
-        if (!existsSync(p.pasta)) throw new ErroDeUso(\`a pasta de entrada não existe: \${p.pasta}\`);
-        const { caminhosDeNotas: _c, ...r } = await indexarPdfsDeNotas(db, p.pasta);
-        void _c;
-        return ok(r);
-      }
-      case '/api/duimp/pasta':
-        return ok(await importarDuimps(db, texto(corpo, 'pasta')));
-      // ---- importações por seleção local (diálogo nativo). Com "simular", roda sobre uma cópia do banco e nada é gravado. ----
-      case '/api/entrada/importar': {
-        if (!opcoes.caminhosLocais) throw new ErroDeUso('a pasta de entrada só está disponível no aplicativo de desktop', 403);
-        const p = pastaDeEntrada(db, opcoes.pastaEntradaPadrao);
-        if (!p) throw new ErroDeUso('a pasta de entrada não está definida: escolha uma em Configurações');
-        const r = await registrandoAndamento(() => importarEntrada(db, p.pasta, { simular: corpo.simular === true }));
-        registrarOperacao(db, { origem: 'app', acao: ACAO_LEITURA_ENTRADA, alvo: p.pasta, resultado: 'ok', detalhe: { simulado: corpo.simular === true, importados: r.xml?.importados ?? 0 } }); // marca o "desde" da pasta vigiada
-        return ok({ ...r, importados: r.xml?.importados ?? 0, duimpsImportadas: r.duimp?.importados ?? 0 });
-      }
-      case '/api/importar/xml-caminhos': {
-        const sel = selecaoLocal(corpo, Boolean(opcoes.caminhosLocais));
-        const simular = corpo.simular === true;
-        const empresa = texto(corpo, 'empresa', false) || undefined;
-        const rodar = async (alvo: DatabaseSync) => {
-          if (sel.modo === 'pasta') return importarPasta(alvo, sel.caminhos[0] as string, { empresa, modoEmpresas: 'por-nota' });
-          const { arquivos, falhas } = await lerArquivosParaImportar(sel.caminhos, (c) => basename(c));
-          return importarComFalhas(alvo, arquivos, falhas, { empresa, modoEmpresas: 'por-nota' });
-        };
-        const rel = await registrandoAndamento(() => (simular ? simularEmCopia(db, rodar) : rodar(db)));
-        return ok({ ...rel, simulado: simular });
-      }
-      case '/api/importar/taxcel-caminhos': {
-        const sel = selecaoLocal(corpo, Boolean(opcoes.caminhosLocais));
-        if (corpo.confirmoAutorizadas !== true) throw new ErroDeUso('confirme que as notas da planilha são autorizadas e não canceladas');
-        const simular = corpo.simular === true;
-        const op = { empresa: texto(corpo, 'empresa', false) || undefined, confirmadoPor: texto(corpo, 'por'), modoEmpresas: 'por-nota' as const };
-        const rodar = (alvo: DatabaseSync) => (sel.modo === 'pasta'
-          ? importarTaxcelPasta(alvo, sel.caminhos[0] as string, op)
-          : importarTaxcel(alvo, sel.caminhos.map((c) => ({ nome: basename(c), caminho: c })), op));
-        const rel = simular ? await simularEmCopia(db, rodar) : await rodar(db);
-        return ok({ ...rel, simulado: simular });
-      }
-      case '/api/duimp/caminhos': {
-        const sel = selecaoLocal(corpo, Boolean(opcoes.caminhosLocais));
-        const simular = corpo.simular === true;
-        const rodar = async (alvo: DatabaseSync) => (sel.modo === 'pasta'
-          ? importarDuimps(alvo, sel.caminhos[0] as string)
-          : importarDuimpsEmMemoria(alvo, sel.caminhos.map((c) => ({ nome: basename(c), bytes: new Uint8Array(readFileSync(c)) }))));
-        const rel = simular ? await simularEmCopia(db, rodar) : await rodar(db);
-        return ok({ ...rel, simulado: simular });
-      }
-      case '/api/regras/importar-tabela': {
-        const sel = selecaoLocal(corpo, Boolean(opcoes.caminhosLocais));
-        if (sel.modo !== 'arquivos' || sel.caminhos.length !== 1) throw new ErroDeUso('escolha uma única planilha .xlsx da tabela oficial');
-        const tipo = texto(corpo, 'tipo');
-        if (!ehTipoTabela(tipo)) throw new ErroDeUso(\`tipo de tabela desconhecido: "\${tipo}" (use \${Object.keys(TABELAS_OFICIAIS).join(', ')})\`);
-        const simular = corpo.simular === true;
-        const por = texto(corpo, 'por');
-        const arquivo = await converterTabelaOficial(tipo, sel.caminhos[0] as string, texto(corpo, 'versao'));
-        const rodar = (alvo: DatabaseSync) => importarDados(alvo, arquivo, basename(sel.caminhos[0] as string), por);
-        const rel = simular ? await simularEmCopia(db, rodar) : rodar(db);
-        return ok({ ...rel, tipo, nomeTabela: TABELAS_OFICIAIS[tipo].nome, fontesNoArquivo: arquivo.fontes?.length ?? 0, regrasNoArquivo: arquivo.regras?.length ?? 0, simulado: simular });
-      }
-      case '/api/ajustes/lote': {
-        const sel = selecaoLocal(corpo, Boolean(opcoes.caminhosLocais));
-        if (sel.modo !== 'arquivos' || sel.caminhos.length !== 1) throw new ErroDeUso('escolha um único arquivo CSV');
-        const simular = corpo.simular === true;
-        const csv = readFileSync(sel.caminhos[0] as string, 'utf8');
-        const op = { empresa: texto(corpo, 'empresa', false) || undefined, por: texto(corpo, 'por') };
-        const rodar = (alvo: DatabaseSync) => importarAjustesCsv(alvo, csv, op);
-        const rel = simular ? await simularEmCopia(db, rodar) : rodar(db);
-        return ok({ ...rel, simulado: simular });
-      }
-      case '/api/regras/verificar-fonte':
-        verificarFonte(db, texto(corpo, 'id'), texto(corpo, 'por'));
-        return ok({ ok: true });
-      case '/api/regras/validar-fonte':
-        return ok(validarPorFonte(db, texto(corpo, 'id'), texto(corpo, 'por')));
-      case '/api/regras/validar':
-        validarRegra(db, Number(corpo.id), texto(corpo, 'por'));
-        return ok({ ok: true });
-      case '/api/regras/revogar':
-        revogarRegra(db, Number(corpo.id), texto(corpo, 'por'), texto(corpo, 'motivo'));
-        return ok({ ok: true });
-      case '/api/ajustes': {
-        const id = adicionarAjuste(db, {
-          empresa: texto(corpo, 'empresa'), competencia: texto(corpo, 'competencia'), tributo: texto(corpo, 'tributo').toUpperCase() as NovoAjuste['tributo'], valor: texto(corpo, 'valor'),
-          tipo: texto(corpo, 'tipo'), descricao: texto(corpo, 'descricao'), fundamentacao: texto(corpo, 'fundamentacao'), por: texto(corpo, 'por'),
-        });
-        return ok({ id });
-      }
-      case '/api/declarada/informar': {
-        // Só anota o que foi declarado, para comparar; não muda o cálculo (nem em competência fechada).
-        try { return ok({ id: informarDeclarada(db, { empresa: texto(corpo, 'empresa'), competencia: texto(corpo, 'competencia'), valores: (corpo.valores ?? {}) as never, origem: texto(corpo, 'origem', false), observacao: texto(corpo, 'observacao', false), por: texto(corpo, 'por') }) }); }
-        catch (e) { throw e instanceof ErroDeUso ? e : new ErroDeUso((e as Error).message); }
-      }
-      case '/api/ocorrencias/marcar': {
-        // Andamento das divergências: só anota o status de trabalho; não muda achados, créditos nem apuração (nem em competência fechada).
-        try { return ok(marcarOcorrencias(db, { itens: corpo.itens as never, status: texto(corpo, 'status'), motivo: texto(corpo, 'motivo', false), por: texto(corpo, 'por') })); }
-        catch (e) { throw e instanceof ErroDeUso ? e : new ErroDeUso((e as Error).message); }
-      }
-      case '/api/ajustes/revogar':
-        revogarAjuste(db, Number(corpo.id), texto(corpo, 'por'), texto(corpo, 'motivo'));
-        return ok({ ok: true });
-      default:
-        throw new ErroDeUso('rota não encontrada', 404);
-    }
-    };
-
-    // Toda ação que muda dados fica no registro de operações (só contagens, nunca conteúdo fiscal).
-    const acao = \`web.\${caminho.replace(/^\\/api\\//, '').replaceAll('/', '.')}\`;
-    try {
-      const r = await executar();
-      const json = 'json' in r ? (r.json as Record<string, unknown> | null) : null;
-      if (json && json.simulado === true) return r; // pré-validação: nada mudou, nada a registrar
-      const contagens = json && typeof json === 'object' ? Object.fromEntries(Object.entries(json).filter(([, v]) => typeof v === 'number')) : undefined;
-      registrarOperacao(db, { origem: 'web', acao, resultado: 'ok', detalhe: contagens });
-      return r;
-    } catch (e) {
-      if (!(e instanceof ErroDeUso && (e.status === 404 || e.status === 405))) registrarOperacao(db, { origem: 'web', acao, resultado: 'erro', mensagem: (e as Error).message.slice(0, 300) });
-      throw e;
-    }
-  };
-}
+`,"../../packages/nucleo/src/web/api.ts":`import { verificacoesDoPeriodo } from '../sped/verificacoes.ts';\r
+import { relatorioSped } from '../sped/excel.ts';\r
+import { cruzarContribuicoes, cruzarSped } from '../sped/cruzamento.ts';\r
+import { abrirIndice, buscar, dispositivo, resumoIndice } from '../legislacao/indice.ts';\r
+import { pesquisar } from '../legislacao/pesquisa.ts';\r
+import { registrarValidacao, situacaoBiblioteca, validadaParecida } from '../legislacao/biblioteca.ts';\r
+import { vigenciaDe } from '../legislacao/vigencia.ts';\r
+import { consultarEnquadramento, type TipoConsulta } from '../enquadramento/consulta.ts';\r
+import { existsSync, mkdtempSync, readFileSync, rmSync, statSync } from 'node:fs';\r
+import { tmpdir } from 'node:os';\r
+import { basename, join } from 'node:path';\r
+import type { DatabaseSync } from 'node:sqlite';\r
+import { adicionarAjuste, apurar, revogarAjuste, type NovoAjuste } from '../apuracao/executar.ts';\r
+import { registrarOperacao } from '../dados/operacoes.ts';\r
+import { hashDoNucleo, VERSAO_APP } from '../versao.ts';\r
+import { porDocumento, porOperacao, porParticipante, porProduto } from '../apuracao/visoes.ts';\r
+import { importarSpedsEmMemoria } from '../sped/gravar.ts';\r
+import { duimpsSemExtrato, importarDuimpsEmMemoria, importarDuimps } from '../importacao/duimp.ts';\r
+import { refsDaNota } from '../apuracao/devolucoes.ts';\r
+import { pendentesDeSchema, validarPendentesDeSchema } from '../dados/schema-pendente.ts';\r
+import { andamentoAtual, comAndamento as registrandoAndamento } from '../importacao/andamento.ts';\r
+import { regraVigente, regrasDoTipo } from './consulta-regras.ts';\r
+import { buscarServico, consultarDuimp, debitoPorCliente, notasSemIbsCbs, errosPorNcm, notasDoCteConsultado, operacoesTriangulares, notasPorCfop, maioresNotas, notasForaDoMes } from './consultas-assistente.ts';\r
+import { listaDeFechamento } from '../dados/lista-fechamento.ts';\r
+import { beneficioDoNbs, beneficioDoNcm, classificacaoDoCClassTrib } from './nbs.ts';\r
+import { resumoDoPainel } from './painel-resumo.ts';\r
+import { oportunidadesDeCredito } from '../creditos/oportunidades.ts';\r
+import { operacoesSemelhantes } from '../auditoria/comportamento.ts';\r
+import { importarComFalhas, importarPasta, importarXmls, lerArquivosParaImportar } from '../importacao/importar.ts';\r
+import { importarTaxcel, importarTaxcelEmMemoria, importarTaxcelPasta } from '../importacao/taxcel.ts';\r
+import { importarAjustesCsv, MODELO_AJUSTES_CSV } from '../importacao/ajustes-csv.ts';\r
+import { simularEmCopia } from '../importacao/simulacao.ts';\r
+import { ACAO_LEITURA_ENTRADA, importarEntrada, inspecionarEntrada, novosNaEntrada, pastaDeEntrada } from '../importacao/pasta-entrada.ts';\r
+import { indexarPdfsDeNotas, pdfDaDuimp, pdfDaNota } from '../importacao/pdf-notas.ts';\r
+import { CATEGORIAS_DOCUMENTO, listarDocumentos } from './documentos.ts';\r
+import { ctesDaNota, notasDoCte } from './vinculos.ts';\r
+\r
+/** PDF de nota maior que isto não é mostrado na janela (um DANFE comum tem menos de 200 KB). */\r
+const LIMITE_PDF_NOTA = 40 * 1024 * 1024;\r
+import { converterTabelaOficial, ehTipoTabela, TABELAS_OFICIAIS } from '../importacao/tabelas-oficiais.ts';\r
+import { importarDados, revogarRegra, validarPorFonte, validarRegra, verificarFonte } from '../regras/repositorio.ts';\r
+import { conferirFontes, ORIENTACAO, ROTULO_SITUACAO, type ResultadoFonte } from '../regras/conferir-fontes.ts';\r
+import { conferirTabelas, type ResultadoTabelas } from '../regras/conferir-tabelas.ts';\r
+import { relatorioFontes } from '../relatorio/fontes.ts';\r
+import { relatorioTabelas } from '../relatorio/tabelas.ts';\r
+import { COLUNAS_LINHAS, COLUNAS_SERVICOS, linhasDaApuracao, linhasDeServicosDaApuracao, relatorioApuracao } from '../relatorio/apuracao.ts';\r
+import { relatorioAuditoria, relatorioCreditos, relatorioNota } from '../relatorio/excel.ts';\r
+import { exportarTaxcel, OPERACOES_TAXCEL, type OperacaoTaxcel } from '../relatorio/taxcel.ts';\r
+import { criarRotasDeDados } from './api-dados.ts';\r
+import { criarRotasPreNota } from './prenota.ts';\r
+import { compararDeclarada, declaradaAtual, historicoDeclarada, informarDeclarada, type CalculadoParaComparar } from '../dados/declarada.ts';\r
+import { grauDeRisco, valorEmJogo } from '../auditoria/risco.ts';\r
+import { documentosAusentes } from './ausentes.ts';\r
+import { andamentos, chaveOcorrencia, EM_ABERTO, historicoOcorrencia, marcarOcorrencias, reabrirCorrigidasQueReapareceram, type StatusAndamento } from '../dados/ocorrencias.ts';\r
+import { camposDeCredito, creditoPorNota, resumoTerceiros } from './terceiros.ts';\r
+import { conferenciasDeServicos, consultarServicos, detalheDoServico, filtroDaConsulta, listaServicos, ROTULO_CATEGORIA } from './servicos.ts';\r
+import { auditarServicos, validarXsdServicos } from '../auditoria/servicos.ts';\r
+import { relatorioServicos } from '../relatorio/servicos.ts';\r
+import { arquivoCsv, gerarCsv } from '../relatorio/csv.ts';\r
+import { corpoObjeto, ErroDeUso, ok, selecaoLocal, texto, type OpcoesRotas, type Pedido, type Resposta } from './comum.ts';\r
+\r
+// API JSON da interface local. Cada rota recebe um pedido já validado pelo servidor (host local, cabeçalho de ação)\r
+// e devolve JSON ou um arquivo. Erros de uso viram mensagens em português (HTTP 400).\r
+\r
+export { ErroDeUso } from './comum.ts';\r
+export type { OpcoesRotas, Pedido, Resposta } from './comum.ts';\r
+\r
+type Linha = Record<string, string | number | null>;\r
+type NotaLinha = Linha & { erros: number; alertas: number; pendentes: number; corretos: number };\r
+const pior = (c: { erros: number; alertas: number; pendentes: number; corretos: number }): string | null =>\r
+  c.erros ? 'ERRO' : c.alertas ? 'ALERTA' : c.pendentes ? 'PENDENTE' : c.corretos ? 'CORRETO' : null;\r
+function ultimaApuracao(db: DatabaseSync, empresa: string | null, competencia: string | null, id?: number) {\r
+  if (id !== undefined) return db.prepare('SELECT * FROM apuracao WHERE id = ?').get(id) as Linha | undefined;\r
+  return db\r
+    .prepare('SELECT * FROM apuracao WHERE (? IS NULL OR empresa_cnpj = ?) AND (? IS NULL OR competencia = ?) ORDER BY id DESC LIMIT 1')\r
+    .get(empresa, empresa, competencia, competencia) as Linha | undefined;\r
+}\r
+\r
+/** Execução de auditoria e de créditos que valem para a tela: as da última apuração do filtro. */\r
+function execucoes(db: DatabaseSync, p: Pedido): { apuracao: Linha | undefined; auditoria: number | null; credito: number | null } {\r
+  const q = p.query;\r
+  const idParam = q.get('apuracao');\r
+  const ap = ultimaApuracao(db, q.get('empresa') || null, q.get('competencia') || null, idParam ? Number(idParam) : undefined);\r
+  return { apuracao: ap, auditoria: (ap?.execucao_auditoria_id as number | undefined) ?? null, credito: (ap?.execucao_credito_id as number | undefined) ?? null };\r
+}\r
+\r
+function estado(db: DatabaseSync): unknown {\r
+  const n = (sql: string): number => (db.prepare(sql).get() as { n: number }).n;\r
+  // Seletor de empresa do topo: as empresas ATIVAS do cadastro, com ou sem notas (uma empresa recém-cadastrada precisa aparecer para ser\r
+  // escolhida), mais, por segurança, qualquer empresa que tenha notas e não esteja no cadastro.\r
+  const empresas = db\r
+    .prepare(\`SELECT cnpj, nome, documentos FROM (\r
+                SELECT e.cnpj cnpj, e.razao_social nome, (SELECT count(*) FROM documento d WHERE d.empresa_cnpj = e.cnpj) documentos\r
+                  FROM empresa e WHERE e.ativa = 1\r
+                UNION ALL\r
+                SELECT d.empresa_cnpj, (SELECT emit_nome FROM documento x WHERE x.emit_cnpj = d.empresa_cnpj LIMIT 1), count(*)\r
+                  FROM documento d WHERE d.empresa_cnpj IS NOT NULL AND d.empresa_cnpj NOT IN (SELECT cnpj FROM empresa) GROUP BY d.empresa_cnpj\r
+              ) ORDER BY documentos DESC, nome, cnpj\`)\r
+    .all();\r
+  return {\r
+    empresas,\r
+    competencias: (db.prepare('SELECT competencia c FROM documento UNION SELECT competencia FROM documento_servico ORDER BY c DESC').all() as { c: string }[]).map((r) => r.c),\r
+    apuracoes: db.prepare('SELECT id, empresa_cnpj empresa, competencia, modo, iniciada_em FROM apuracao ORDER BY id DESC LIMIT 30').all(),\r
+    regras: {\r
+      validadas: n("SELECT count(*) n FROM regra WHERE status = 'validada'"),\r
+      rascunho: n("SELECT count(*) n FROM regra WHERE status = 'rascunho'"),\r
+      provisorias: n("SELECT count(*) n FROM regra WHERE provisoria = 1 AND status <> 'revogada'"),\r
+      fontesNaoVerificadas: n("SELECT count(*) n FROM fonte_legal WHERE verificada_em IS NULL"),\r
+    },\r
+    versaoApp: VERSAO_APP,\r
+    hashNucleo: hashDoNucleo(),\r
+    documentos: n('SELECT count(*) n FROM documento'),\r
+    servicos: n('SELECT count(*) n FROM documento_servico'),\r
+    duimps: n('SELECT count(*) n FROM duimp'),\r
+    duimpsFaltando: duimpsSemExtrato(db), // banco todo; o Painel usa a rota filtrada /api/duimp/faltando (empresa e competência) e a importação, os períodos lidos\r
+  };\r
+}\r
+\r
+function apuracaoCompleta(db: DatabaseSync, p: Pedido): unknown {\r
+  const { apuracao, auditoria, credito } = execucoes(db, p);\r
+  if (!apuracao) return { apuracao: null };\r
+  const id = apuracao.id as number;\r
+  return {\r
+    apuracao: { id, empresa: apuracao.empresa_cnpj, competencia: apuracao.competencia, modo: apuracao.modo, iniciadaEm: apuracao.iniciada_em },\r
+    terceiros: resumoTerceiros(db, apuracao.empresa_cnpj as string, apuracao.competencia as string, credito, auditoria),\r
+    resumo: JSON.parse(apuracao.resumo_json as string),\r
+    visoes: {\r
+      // a visão por documento leva a chave da nota para abrir o detalhe\r
+      documento: (() => {\r
+        const chaves = new Map((db.prepare('SELECT id, chave FROM documento').all() as { id: number; chave: string }[]).map((r) => [String(r.id), r.chave]));\r
+        return porDocumento(db, id).map((v) => ({ ...v, nota: chaves.get(v.chave) ?? null }));\r
+      })(),\r
+      produto: porProduto(db, id), participante: porParticipante(db, id), operacao: porOperacao(db, id),\r
+    },\r
+    ajustes: db.prepare('SELECT * FROM ajuste_apuracao WHERE empresa_cnpj = ? AND competencia = ? ORDER BY id').all(apuracao.empresa_cnpj as string, apuracao.competencia as string),\r
+    pendentes: db\r
+      .prepare(\`SELECT p.tipo, p.motivo, d.numero, d.chave, d.dh_emissao, d.papel FROM apuracao_pendencia p JOIN documento d ON d.id = p.documento_id WHERE p.apuracao_id = ? ORDER BY d.dh_emissao\`)\r
+      .all(id),\r
+  };\r
+}\r
+\r
+/**\r
+ * As linhas da apuração para a tela "Detalhe da apuração": as mesmas do Excel (abas LINHAS e SERVICOS_E_FRETES), sem filtro — a tela filtra e agrupa\r
+ * no navegador, como os resumos do Excel. Devolve o cabeçalho de cada tabela na mesma ordem em que o Excel a grava.\r
+ */\r
+function linhasDaApuracaoParaTela(db: DatabaseSync, p: Pedido): unknown {\r
+  const { apuracao } = execucoes(db, p);\r
+  if (!apuracao) return { apuracao: null, notas: [], servicos: [] };\r
+  const id = apuracao.id as number;\r
+  return {\r
+    apuracao: { id, empresa: apuracao.empresa_cnpj, competencia: apuracao.competencia, modo: apuracao.modo, iniciadaEm: apuracao.iniciada_em },\r
+    colunasNotas: COLUNAS_LINHAS.map((c) => c.nome), colunasServicos: COLUNAS_SERVICOS.map((c) => c.nome),\r
+    notas: linhasDaApuracao(db, id), servicos: linhasDeServicosDaApuracao(db, id),\r
+  };\r
+}\r
+\r
+function listaNotas(db: DatabaseSync, p: Pedido): unknown {\r
+  const q = p.query;\r
+  const { auditoria } = execucoes(db, p);\r
+  const termo = (q.get('q') ?? '').trim().toLowerCase();\r
+  const linhas = db\r
+    .prepare(\r
+      \`SELECT d.id, d.chave, d.numero, d.serie, d.dh_emissao, d.papel, d.situacao, d.emit_nome, d.emit_cnpj, d.dest_nome, d.dest_doc, d.nat_op, d.empresa_cnpj, d.competencia, d.origem,\r
+              (SELECT count(*) FROM item i WHERE i.documento_id = d.id) itens,\r
+              (SELECT printf('%.2f', coalesce(sum(CAST(i.v_ibs AS REAL)), 0) + coalesce(sum(CAST(i.v_cbs AS REAL)), 0)) FROM item i WHERE i.documento_id = d.id) ibs_cbs,\r
+              coalesce((SELECT sum(CASE WHEN a.status = 'ERRO' THEN 1 ELSE 0 END) FROM achado a WHERE a.execucao_id = ? AND a.documento_id = d.id), 0) erros,\r
+              coalesce((SELECT sum(CASE WHEN a.status = 'ALERTA' THEN 1 ELSE 0 END) FROM achado a WHERE a.execucao_id = ? AND a.documento_id = d.id), 0) alertas,\r
+              coalesce((SELECT sum(CASE WHEN a.status = 'PENDENTE' THEN 1 ELSE 0 END) FROM achado a WHERE a.execucao_id = ? AND a.documento_id = d.id), 0) pendentes,\r
+              coalesce((SELECT sum(CASE WHEN a.status = 'CORRETO' THEN 1 ELSE 0 END) FROM achado a WHERE a.execucao_id = ? AND a.documento_id = d.id), 0) corretos\r
+         FROM documento d\r
+        WHERE (? IS NULL OR d.empresa_cnpj = ?) AND (? IS NULL OR d.competencia = ?) AND (? IS NULL OR d.papel = ?)\r
+        ORDER BY d.dh_emissao DESC, d.id DESC\`,\r
+    )\r
+    .all(auditoria, auditoria, auditoria, auditoria, q.get('empresa') || null, q.get('empresa') || null, q.get('competencia') || null, q.get('competencia') || null, q.get('papel') || null, q.get('papel') || null) as unknown as NotaLinha[];\r
+  const status = q.get('status') || null;\r
+  const credito_f = q.get('credito') || null;\r
+  const limite = Math.max(1, Number(q.get('limite')) || 600);\r
+  // Crédito de IBS/CBS por nota de entrada (a análise de créditos da mesma apuração): mostra quais notas de terceiros estão com o crédito bloqueado por erro.\r
+  const { credito } = execucoes(db, p);\r
+  const creditoDasNotas = creditoPorNota(db, credito, auditoria);\r
+  const saida = linhas\r
+    .map((l): NotaLinha & { status: string | null } => ({ ...l, status: pior(l), ...camposDeCredito(creditoDasNotas.get(l.id as number)) }))\r
+    .filter((l) => !status || l.status === status || (status === 'SEM_CONFERENCIA' && l.status === null))\r
+    // Filtro de crédito (tela Notas, 03/12/2026): situação do crédito de IBS/CBS da nota de entrada; 'SEM_ANALISE' = entrada ainda sem análise.\r
+    .filter((l) => !credito_f || (credito_f === 'SEM_ANALISE' ? (l.papel === 'entrada_terceiros' || l.papel === 'entrada_propria') && !l.credito_situacao : l.credito_situacao === credito_f))\r
+    .filter((l) => !termo || [l.numero, l.chave, l.emit_nome, l.dest_nome, l.nat_op, l.emit_cnpj, l.dest_doc].some((v) => String(v ?? '').toLowerCase().includes(termo)));\r
+  const contagem: Record<string, number> = { ERRO: 0, ALERTA: 0, PENDENTE: 0, CORRETO: 0, SEM_CONFERENCIA: 0 };\r
+  for (const l of linhas) contagem[pior(l) ?? 'SEM_CONFERENCIA'] = (contagem[pior(l) ?? 'SEM_CONFERENCIA'] ?? 0) + 1;\r
+  return {\r
+    total: linhas.length, filtradas: saida.length, contagem, notas: q.get('todos') === '1' ? saida : saida.slice(0, limite), execucaoAuditoria: auditoria,\r
+    terceiros: resumoTerceiros(db, q.get('empresa') || null, q.get('competencia') || null, credito, auditoria),\r
+  };\r
+}\r
+\r
+function detalheNota(db: DatabaseSync, p: Pedido, chave: string): unknown {\r
+  const d = db.prepare('SELECT * FROM documento WHERE chave = ?').get(chave) as (Linha & { dados_json: string; id: number; empresa_cnpj: string; competencia: string }) | undefined;\r
+  if (!d) throw new ErroDeUso('documento não encontrado', 404);\r
+  const ex = execucoes(db, new URLSearchParams(p.query.toString()).has('apuracao') ? p : { ...p, query: new URLSearchParams({ empresa: d.empresa_cnpj, competencia: d.competencia, ...(p.query.get('apuracao') ? { apuracao: p.query.get('apuracao') as string } : {}) }) });\r
+  const doc = JSON.parse(d.dados_json) as { itens: { nDI: string | null }[] } & Record<string, unknown>;\r
+  const achados = ex.auditoria\r
+    ? (db.prepare('SELECT * FROM achado WHERE execucao_id = ? AND documento_id = ? ORDER BY n_item, id').all(ex.auditoria, d.id) as Linha[]).map((a) => ({ ...a, memoria: a.memoria_json ? JSON.parse(a.memoria_json as string) : null, memoria_json: undefined }))\r
+    : [];\r
+  const creditos = ex.credito\r
+    ? (db.prepare('SELECT * FROM credito_item WHERE execucao_id = ? AND documento_id = ? ORDER BY n_item').all(ex.credito, d.id) as Linha[]).map((c) => ({ ...c, condicoes: JSON.parse(c.condicoes_json as string), memoria: c.memoria_json ? JSON.parse(c.memoria_json as string) : null, condicoes_json: undefined, memoria_json: undefined }))\r
+    : [];\r
+  const dis = [...new Set(doc.itens.map((i) => i.nDI).filter((x): x is string => !!x))];\r
+  const declaracoes = dis.map((n) => db.prepare('SELECT dados_json FROM duimp WHERE numero = ?').get(n) as { dados_json: string } | undefined).filter((x): x is { dados_json: string } => !!x).map((x) => JSON.parse(x.dados_json));\r
+  const { xml_bruto: _x, dados_json: _d, dados_origem: _o, ...cabecalho } = d as Linha & { xml_bruto?: string; dados_origem?: string };\r
+  void _x; void _d; void _o;\r
+  // Notas referenciadas no cabeçalho (complementar, ajuste, devolução): a original no banco, com link, ou só a chave quando não foi importada.\r
+  const buscaRef = db.prepare('SELECT numero, papel FROM documento WHERE chave = ?');\r
+  const referenciadas = refsDaNota(doc as unknown as { refNFe: string[] }, (d as Linha & { xml_bruto?: string }).xml_bruto ?? null)\r
+    .map((k) => { const o = buscaRef.get(k) as { numero: string | null; papel: string } | undefined; return { chave: k, numero: o?.numero ?? null, noBanco: Boolean(o) }; });\r
+  return { documento: cabecalho, dados: doc, achados, creditos, declaracoes, referenciadas, execucaoAuditoria: ex.auditoria, execucaoCredito: ex.credito };\r
+}\r
+\r
+function divergencias(db: DatabaseSync, p: Pedido): unknown {\r
+  const q = p.query;\r
+  const { auditoria } = execucoes(db, p);\r
+  if (!auditoria) return { total: 0, itens: [] };\r
+  const termo = (q.get('q') ?? '').trim().toLowerCase();\r
+  const status = q.get('status') || null;\r
+  const codigo = q.get('codigo') || null;\r
+  // Origem da nota: 'propria' = emitida pela empresa (saídas e entradas próprias); 'terceiros' = entradas emitidas por terceiros. Sem o parâmetro, todas.\r
+  const origem = q.get('origem') === 'propria' || q.get('origem') === 'terceiros' ? (q.get('origem') as 'propria' | 'terceiros') : null;\r
+  const daOrigem = (papel: unknown): boolean => origem === null || (origem === 'terceiros') === (papel === 'entrada_terceiros');\r
+  const linhas = db\r
+    .prepare(\r
+      \`SELECT a.id, a.status, a.codigo, a.regra_ref, a.campo, a.valor_informado, a.valor_esperado, a.diferenca, a.motivo, a.fundamentacao, a.sugestao, a.provisorio, a.n_item,\r
+              d.numero, d.chave, d.papel, d.emit_cnpj, d.emit_nome, d.dest_nome, d.empresa_cnpj, i.c_prod, i.x_prod,\r
+              coalesce(i.v_bc, (SELECT sum(CAST(x.v_bc AS REAL)) FROM item x WHERE x.documento_id = a.documento_id)) i_v_bc, coalesce(i.v_ibs, (SELECT sum(CAST(x.v_ibs AS REAL)) FROM item x WHERE x.documento_id = a.documento_id)) i_v_ibs, coalesce(i.v_cbs, (SELECT sum(CAST(x.v_cbs AS REAL)) FROM item x WHERE x.documento_id = a.documento_id)) i_v_cbs\r
+         FROM achado a JOIN documento d ON d.id = a.documento_id LEFT JOIN item i ON i.documento_id = a.documento_id AND i.n_item = a.n_item\r
+        WHERE a.execucao_id = ? AND a.status <> 'CORRETO' AND (? IS NULL OR a.status = ?) AND (? IS NULL OR a.codigo = ?)\r
+        ORDER BY CASE a.status WHEN 'ERRO' THEN 0 WHEN 'ALERTA' THEN 1 ELSE 2 END, d.dh_emissao, d.id, a.n_item\`,\r
+    )\r
+    .all(auditoria, status, status, codigo, codigo) as Linha[];\r
+  // Andamento de cada divergência (dados/ocorrencias.ts): sem marcação, é "pendente".\r
+  const marcados = andamentos(db, { empresa: q.get('empresa') || null });\r
+  const comAndamento = linhas.map((l): Linha & { andamento: StatusAndamento; andamento_motivo: string | null } => {\r
+    const o = marcados.get(chaveOcorrencia({ chave: l.chave as string, n_item: (l.n_item as number | null) ?? 0, codigo: l.codigo as string, campo: l.campo as string }));\r
+    // Grau de risco (auditoria/risco.ts): valor em jogo × gravidade; só prioriza, não muda nada.\r
+    const valor = valorEmJogo(l.campo as string, (l.diferenca as string | null) ?? null, { v_bc: l.i_v_bc == null ? null : String(l.i_v_bc), v_ibs: l.i_v_ibs == null ? null : String(l.i_v_ibs), v_cbs: l.i_v_cbs == null ? null : String(l.i_v_cbs) });\r
+    return { ...l, i_v_bc: null, i_v_ibs: null, i_v_cbs: null, valor_em_jogo: valor.toFixed(2), risco: grauDeRisco(l.status as string, valor), andamento: (o?.status ?? 'pendente') as StatusAndamento, andamento_motivo: o?.motivo ?? null, andamento_por: o?.atualizado_por ?? null, andamento_em: o?.atualizado_em ?? null, andamento_reapareceu: o?.reapareceu === 1 ? 1 : 0 };\r
+  });\r
+  const filtroAndamento = q.get('andamento') || '';\r
+  const doAndamento = (a: StatusAndamento): boolean => !filtroAndamento || (filtroAndamento === 'aberto' ? EM_ABERTO.has(a) : filtroAndamento === 'resolvido' ? !EM_ABERTO.has(a) : a === filtroAndamento);\r
+  const daOrigemTodas = comAndamento.filter((l) => daOrigem(l.papel));\r
+  const porAndamento: Record<string, number> = {};\r
+  for (const l of daOrigemTodas) porAndamento[l.andamento] = (porAndamento[l.andamento] ?? 0) + 1;\r
+  const filtroRisco = q.get('risco') || '';\r
+  const porRisco: Record<string, number> = {};\r
+  for (const l of daOrigemTodas.filter((x) => doAndamento(x.andamento))) porRisco[l.risco as string] = (porRisco[l.risco as string] ?? 0) + 1;\r
+  const doTipo = daOrigemTodas.filter((l) => doAndamento(l.andamento) && (!filtroRisco || l.risco === filtroRisco));\r
+  const filtradas = doTipo.filter((l) => !termo || [l.numero, l.emit_nome, l.dest_nome, l.motivo, l.campo, l.x_prod, l.codigo, l.andamento_motivo].some((v) => String(v ?? '').toLowerCase().includes(termo)));\r
+  const codigos = db.prepare("SELECT a.codigo, a.status, count(*) n FROM achado a JOIN documento d ON d.id = a.documento_id WHERE a.execucao_id = ? AND a.status <> 'CORRETO' AND (? IS NULL OR (? = 'terceiros') = (d.papel = 'entrada_terceiros')) GROUP BY a.codigo, a.status ORDER BY n DESC").all(auditoria, origem, origem);\r
+  // contagem por origem (sem os filtros de situação e tipo), para os rótulos das abas\r
+  const porOrigem = db.prepare("SELECT CASE WHEN d.papel = 'entrada_terceiros' THEN 'terceiros' ELSE 'propria' END o, a.status, count(*) n FROM achado a JOIN documento d ON d.id = a.documento_id WHERE a.execucao_id = ? AND a.status <> 'CORRETO' GROUP BY o, a.status").all(auditoria);\r
+  return { porOrigem, porAndamento, porRisco, total: doTipo.length, totalDaOrigem: daOrigemTodas.length, filtradas: filtradas.length, codigos, itens: q.get('todos') === '1' ? filtradas : filtradas.slice(0, 800) };\r
+}\r
+\r
+function creditos(db: DatabaseSync, p: Pedido): unknown {\r
+  const q = p.query;\r
+  const { credito, auditoria } = execucoes(db, p);\r
+  if (!credito) return { total: 0, itens: [], resumo: null };\r
+  const termo = (q.get('q') ?? '').trim().toLowerCase();\r
+  const classe = q.get('classe') || null;\r
+  const soComErro = q.get('nota') === 'erro';\r
+  const linhas = (db\r
+    .prepare(\r
+      \`SELECT c.id, c.classe, c.regime, c.n_item, c.valor_ibs, c.valor_cbs, c.credito_ibs, c.credito_cbs, c.motivo, c.fundamentacao, c.condicoes_json, c.provisorio,\r
+              d.numero, d.chave, d.papel, d.emit_cnpj, d.emit_nome, d.dest_nome, d.empresa_cnpj, i.c_prod, i.x_prod, i.ncm, i.cst, i.c_class_trib,\r
+              coalesce((SELECT count(*) FROM achado a WHERE a.execucao_id = ? AND a.documento_id = d.id AND a.status = 'ERRO'), 0) nota_erros\r
+         FROM credito_item c JOIN documento d ON d.id = c.documento_id LEFT JOIN item i ON i.documento_id = c.documento_id AND i.n_item = c.n_item\r
+        WHERE c.execucao_id = ? AND (? IS NULL OR c.classe = ?) ORDER BY c.classe, d.dh_emissao, d.id, c.n_item\`,\r
+    )\r
+    .all(auditoria, credito, classe, classe) as Linha[]).filter((l) => !soComErro || Number(l.nota_erros) > 0);\r
+  const filtradas = linhas\r
+    .filter((l) => !termo || [l.numero, l.emit_nome, l.x_prod, l.ncm, l.motivo].some((v) => String(v ?? '').toLowerCase().includes(termo)))\r
+    .map((l) => ({ ...l, condicoes: JSON.parse(l.condicoes_json as string), condicoes_json: undefined }));\r
+  const exec = db.prepare('SELECT resumo_json, modo, regime_empresa FROM execucao_credito WHERE id = ?').get(credito) as { resumo_json: string; modo: string; regime_empresa: string | null } | undefined;\r
+  return { total: linhas.length, filtradas: filtradas.length, itens: q.get('todos') === '1' ? filtradas : filtradas.slice(0, 800), resumo: exec ? JSON.parse(exec.resumo_json) : null, modo: exec?.modo ?? null };\r
+}\r
+\r
+function regrasResumo(db: DatabaseSync): unknown {\r
+  return {\r
+    porTipo: db.prepare("SELECT tipo, sum(CASE WHEN status='validada' THEN 1 ELSE 0 END) validadas, sum(CASE WHEN status='rascunho' THEN 1 ELSE 0 END) rascunho, sum(CASE WHEN status='revogada' THEN 1 ELSE 0 END) revogadas, sum(provisoria) provisorias FROM regra GROUP BY tipo ORDER BY tipo").all(),\r
+    fontes: db\r
+      .prepare(\r
+        \`SELECT f.id, f.norma, f.dispositivo, f.descricao, f.trecho, f.url, f.versao, f.verificada_em, f.verificada_por,\r
+                (SELECT count(*) FROM regra_fonte rf JOIN regra r ON r.id = rf.regra_id WHERE rf.fonte_id = f.id AND r.status = 'rascunho') rascunho,\r
+                (SELECT count(*) FROM regra_fonte rf JOIN regra r ON r.id = rf.regra_id WHERE rf.fonte_id = f.id AND r.status = 'validada') validadas\r
+           FROM fonte_legal f ORDER BY (f.verificada_em IS NOT NULL), f.id\`,\r
+      )\r
+      .all(),\r
+    provisorias: db.prepare("SELECT id, tipo, chave, vigencia_ini, vigencia_fim, status, observacao FROM regra WHERE provisoria = 1 AND status <> 'revogada' ORDER BY tipo, chave").all(),\r
+  };\r
+}\r
+\r
+function listaRegras(db: DatabaseSync, q: URLSearchParams): unknown {\r
+  const termo = (q.get('q') ?? '').trim().toLowerCase();\r
+  const tipo = q.get('tipo') || null;\r
+  const status = q.get('status') || null;\r
+  const linhas = db\r
+    .prepare(\r
+      \`SELECT r.id, r.tipo, r.chave, r.valor_json, r.vigencia_ini, r.vigencia_fim, r.status, r.provisoria, r.observacao, r.validada_por, r.validada_em,\r
+              (SELECT group_concat(rf.fonte_id, ', ') FROM regra_fonte rf WHERE rf.regra_id = r.id) fontes\r
+         FROM regra r WHERE (? IS NULL OR r.tipo = ?) AND (? IS NULL OR r.status = ?) ORDER BY r.tipo, r.chave, r.vigencia_ini\`,\r
+    )\r
+    .all(tipo, tipo, status, status) as Linha[];\r
+  const f = linhas.filter((l) => !termo || [l.chave, l.valor_json, l.observacao, l.fontes].some((v) => String(v ?? '').toLowerCase().includes(termo)));\r
+  return { total: linhas.length, filtradas: f.length, regras: f.slice(0, 300) };\r
+}\r
+\r
+async function comArquivoTemporario(gerar: (caminho: string) => Promise<void>, nome: string): Promise<Resposta> {\r
+  const dir = mkdtempSync(join(tmpdir(), 'apuracao-export-'));\r
+  try {\r
+    const caminho = join(dir, nome);\r
+    await gerar(caminho);\r
+    return { status: 200, arquivo: { nome, tipo: 'application/vnd.openxmlformats-officedocument.spreadsheetml.sheet', bytes: readFileSync(caminho) } };\r
+  } finally {\r
+    rmSync(dir, { recursive: true, force: true });\r
+  }\r
+}\r
+\r
+export function criarRotas(db: DatabaseSync, opcoes: OpcoesRotas = {}): (p: Pedido) => Promise<Resposta> {\r
+  const rotasDeDados = criarRotasDeDados(db, opcoes);\r
+  const rotasPreNota = criarRotasPreNota(db);\r
+  // Última conferência com os documentos oficiais: guardada só em memória, para o relatório em Excel sair do mesmo resultado que a tela mostra.\r
+  const conferencia: { fontes?: { resultados: ResultadoFonte[]; pasta: string }; tabelas?: { resultado: ResultadoTabelas; pasta: string } } = {};\r
+  return async (p) => {\r
+    const deDados = await rotasDeDados(p);\r
+    if (deDados) return deDados;\r
+    const dePreNota = await rotasPreNota(p);\r
+    if (dePreNota) return dePreNota;\r
+    const { metodo, caminho, query: q } = p;\r
+    const leitura = metodo === 'GET';\r
+\r
+    if (leitura) {\r
+      if (caminho === '/api/estado') return ok(estado(db));\r
+      if (caminho === '/api/apuracao') return ok(apuracaoCompleta(db, p));\r
+      if (caminho === '/api/apuracao/linhas') return ok(linhasDaApuracaoParaTela(db, p));\r
+      if (caminho === '/api/notas') return ok(listaNotas(db, p));\r
+      const m = /^\\/api\\/notas\\/(\\d{44})$/.exec(caminho);\r
+      if (m) return ok(detalheNota(db, p, m[1] as string));\r
+      const mx = /^\\/api\\/notas\\/(\\d{44})\\/xml$/.exec(caminho);\r
+      if (mx) {\r
+        const r = db.prepare('SELECT xml_bruto, origem FROM documento WHERE chave = ?').get(mx[1] as string) as { xml_bruto: string; origem: string } | undefined;\r
+        if (!r) throw new ErroDeUso('documento não encontrado', 404);\r
+        if (r.origem !== 'xml') throw new ErroDeUso('esta nota foi importada de planilha e não tem XML; importe o XML da nota para obtê-lo', 404);\r
+        return { status: 200, arquivo: { nome: \`\${mx[1] as string}.xml\`, tipo: 'application/xml; charset=utf-8', bytes: new TextEncoder().encode(r.xml_bruto) } };\r
+      }\r
+      // PDF da nota (DANFE, DANFSe, DACTE) que está na pasta de entrada, ligado pela chave de acesso (44 dígitos; 50 na NFS-e). Servido para ser mostrado na janela.\r
+      const mp = /^\\/api\\/documentos\\/(\\d{44}|\\d{50})\\/pdf$/.exec(caminho);\r
+      if (mp) {\r
+        if (!opcoes.caminhosLocais) throw new ErroDeUso('o PDF da nota só está disponível no aplicativo de desktop', 403);\r
+        const arq = pdfDaNota(db, mp[1] as string);\r
+        if (!arq) throw new ErroDeUso('nenhum PDF desta nota foi encontrado na pasta de entrada', 404);\r
+        if (statSync(arq).size > LIMITE_PDF_NOTA) throw new ErroDeUso('o PDF desta nota é grande demais para ser mostrado aqui', 413);\r
+        const bytes = readFileSync(arq);\r
+        if (bytes.subarray(0, 5).toString('latin1') !== '%PDF-') throw new ErroDeUso('o arquivo encontrado não é um PDF válido', 422);\r
+        return { status: 200, arquivo: { nome: \`\${mp[1] as string}.pdf\`, tipo: 'application/pdf', bytes, inline: true } };\r
+      }\r
+      // Lista única de documentos do período (NF-e, NFS-e, CT-e e DUIMP/DI), com a indicação de quais têm PDF (tela Documentos).\r
+      if (caminho === '/api/documentos/lista') {\r
+        const pasta = opcoes.caminhosLocais ? pastaDeEntrada(db, opcoes.pastaEntradaPadrao)?.pasta ?? null : null;\r
+        return ok({ ...listarDocumentos(db, { empresa: q.get('empresa') || null, competencia: q.get('competencia') || null }, pasta), categorias: CATEGORIAS_DOCUMENTO });\r
+      }\r
+      // Vínculo CT-e ↔ NF-e: do CT-e, as NF-e que ele transportou (as importadas, vendas ou compras, e quantas não foram); da NF-e, os CT-e do frete dela.\r
+      const mv = /^\\/api\\/documentos\\/(\\d{44})\\/vinculos$/.exec(caminho);\r
+      if (mv) {\r
+        const chaveDoc = mv[1] as string;\r
+        const cte = db.prepare("SELECT xml_bruto FROM documento_servico WHERE chave = ? AND tipo = 'cte'").get(chaveDoc) as { xml_bruto: string } | undefined;\r
+        if (cte) return ok({ tipo: 'CT-e', ...notasDoCte(db, cte.xml_bruto), ctes: [] });\r
+        if (!db.prepare('SELECT 1 FROM documento WHERE chave = ?').get(chaveDoc)) throw new ErroDeUso('documento não encontrado', 404);\r
+        return ok({ tipo: 'NF-e', notas: [], semNota: [], ctes: ctesDaNota(db, chaveDoc) });\r
+      }\r
+      // PDF do extrato de uma DUIMP/DI: o arquivo de onde ela foi importada, dentro da pasta de entrada.\r
+      const md = /^\\/api\\/duimp\\/([A-Za-z0-9]{3,40})\\/pdf$/.exec(caminho);\r
+      if (md) {\r
+        if (!opcoes.caminhosLocais) throw new ErroDeUso('o PDF da declaração só está disponível no aplicativo de desktop', 403);\r
+        const pasta = pastaDeEntrada(db, opcoes.pastaEntradaPadrao);\r
+        const arq = pasta ? pdfDaDuimp(db, md[1] as string, pasta.pasta) : null;\r
+        if (!arq) throw new ErroDeUso('o PDF desta declaração não foi encontrado na pasta de entrada', 404);\r
+        if (statSync(arq).size > LIMITE_PDF_NOTA) throw new ErroDeUso('o PDF desta declaração é grande demais para ser mostrado aqui', 413);\r
+        const bytes = readFileSync(arq);\r
+        if (bytes.subarray(0, 5).toString('latin1') !== '%PDF-') throw new ErroDeUso('o arquivo encontrado não é um PDF válido', 422);\r
+        return { status: 200, arquivo: { nome: \`\${md[1] as string}.pdf\`, tipo: 'application/pdf', bytes, inline: true } };\r
+      }\r
+      if (caminho === '/api/servicos') return ok(listaServicos(db, q));\r
+      if (caminho === '/api/servicos/conferencias') return ok(conferenciasDeServicos(db, q));\r
+      if (caminho === '/api/exportar/servicos.csv') {\r
+        const linhas = consultarServicos(db, filtroDaConsulta(q));\r
+        const dados = linhas.map((l) => ({ l, d: detalheDoServico(l) }));\r
+        return { status: 200, arquivo: arquivoCsv('servicos.csv', gerarCsv([\r
+          { titulo: 'documento', valor: ({ l }) => (l.tipo === 'nfse' ? 'NFS-e' : 'CT-e') }, { titulo: 'papel_da_empresa', valor: ({ l }) => ROTULO_CATEGORIA[\`\${l.tipo}-\${l.papel}\`] ?? l.papel },\r
+          { titulo: 'numero', valor: ({ l }) => l.numero }, { titulo: 'serie', valor: ({ l }) => l.serie }, { titulo: 'emissao', valor: ({ l }) => l.dh_emissao }, { titulo: 'competencia', valor: ({ l }) => l.competencia },\r
+          { titulo: 'situacao', valor: ({ l }) => l.situacao }, { titulo: 'emitente', valor: ({ l }) => l.emit_nome }, { titulo: 'cnpj_emitente', valor: ({ l }) => l.emit_doc },\r
+          { titulo: 'tomador', valor: ({ l }) => l.tomador_nome }, { titulo: 'cnpj_tomador', valor: ({ l }) => l.tomador_doc },\r
+          { titulo: 'valor', valor: ({ l }) => l.valor_servico, tipo: 'moeda' }, { titulo: 'base_ibs_cbs', valor: ({ l }) => l.v_bc, tipo: 'moeda' },\r
+          { titulo: 'ibs', valor: ({ l }) => l.v_ibs, tipo: 'moeda' }, { titulo: 'cbs', valor: ({ l }) => l.v_cbs, tipo: 'moeda' },\r
+          { titulo: 'cst', valor: ({ l }) => l.cst }, { titulo: 'cclasstrib', valor: ({ l }) => l.c_class_trib },\r
+          { titulo: 'indicador_operacao', valor: ({ d }) => d.detalhe.cIndOp }, { titulo: 'cfop', valor: ({ d }) => d.detalhe.CFOP }, { titulo: 'c_stat', valor: ({ l }) => l.c_stat },\r
+          { titulo: 'ambiente', valor: ({ l }) => l.tp_amb }, { titulo: 'chave', valor: ({ l }) => l.chave },\r
+        ], dados)) };\r
+      }\r
+      if (caminho === '/api/exportar/servicos.xlsx') {\r
+        const f = filtroDaConsulta(q);\r
+        const nome = \`Servicos-e-fretes-\${f.competencia ?? 'todas'}.xlsx\`;\r
+        try {\r
+          return await comArquivoTemporario((c) => relatorioServicos(db, c, f).then(() => undefined), nome);\r
+        } catch (e) {\r
+          if (e instanceof Error && e.message.startsWith('nenhuma NFS-e')) throw new ErroDeUso(e.message, 404);\r
+          throw e;\r
+        }\r
+      }\r
+      if (caminho === '/api/divergencias') return ok(divergencias(db, p));\r
+      if (caminho === '/api/andamento') return ok(andamentoAtual());\r
+      if (caminho === '/api/schema/pendentes') return ok(pendentesDeSchema(db));\r
+      if (caminho === '/api/comportamento') return ok({ itens: operacoesSemelhantes(db, q.get('empresa') ?? '', q.get('competencia') ?? '') });\r
+      if (caminho === '/api/ausentes') return ok({ itens: documentosAusentes(db, q.get('empresa') ?? '', q.get('competencia') ?? '') });\r
+      if (caminho === '/api/declarada') {\r
+        // Apuração declarada × calculada: a informação vigente, o histórico e a comparação com a última apuração do programa (dados/declarada.ts).\r
+        const empresa = q.get('empresa') ?? ''; const competencia = q.get('competencia') ?? '';\r
+        const atual = declaradaAtual(db, empresa, competencia);\r
+        const ap = db.prepare('SELECT id, modo, iniciada_em, resumo_json FROM apuracao WHERE empresa_cnpj = ? AND competencia = ? AND resumo_json IS NOT NULL ORDER BY id DESC LIMIT 1').get(empresa, competencia) as { id: number; modo: string; iniciada_em: string; resumo_json: string } | undefined;\r
+        const comparacao = atual && ap ? compararDeclarada(atual, JSON.parse(ap.resumo_json) as CalculadoParaComparar) : null;\r
+        return ok({ atual, historico: historicoDeclarada(db, empresa, competencia), apuracao: ap ? { id: ap.id, modo: ap.modo, iniciadaEm: ap.iniciada_em } : null, comparacao });\r
+      }\r
+      if (caminho === '/api/ocorrencias/historico') return ok({ historico: historicoOcorrencia(db, { chave: q.get('chave') ?? '', nItem: Number(q.get('n_item') ?? 0), codigo: q.get('codigo') ?? '', campo: q.get('campo') ?? '' }) });\r
+      if (caminho === '/api/creditos') return ok(creditos(db, p));\r
+      if (caminho === '/api/competencias/lista-fechamento') return ok(listaDeFechamento(db, q.get('empresa') ?? '', q.get('competencia') ?? '')); // assistente: o que falta para fechar\r
+      if (caminho === '/api/regras/vigente') return ok(regraVigente(db, q.get('tipo') ?? '', q.get('chave') ?? '', q.get('data') || undefined)); // assistente (web/consulta-regras.ts)\r
+      if (caminho === '/api/regras/do-tipo') return ok(regrasDoTipo(db, q.get('tipo') ?? '', q.get('data') || undefined));\r
+      if (caminho === '/api/duimp/faltando') { // DI/DUIMP sem extrato só da empresa e da competência pedidas (Painel, 01/12/2026)\r
+        const emp = q.get('empresa'); const comp = q.get('competencia');\r
+        return ok({ itens: emp && comp ? duimpsSemExtrato(db, [{ empresa: emp, competencia: comp }]) : [] });\r
+      }\r
+      if (caminho === '/api/assistente/servico') return ok(buscarServico(db, q.get('q') ?? '')); // "qual cClassTrib usar para <serviço>?"\r
+      if (caminho === '/api/assistente/debito-por-cliente') return ok(debitoPorCliente(db, q.get('empresa') ?? '', q.get('competencia') ?? '')); // "quais clientes geraram mais débito?"\r
+      if (caminho === '/api/assistente/sem-ibscbs') return ok(notasSemIbsCbs(db, q.get('empresa') ?? '', q.get('competencia') ?? '')); // "quais notas vieram sem IBS/CBS?"\r
+      if (caminho.startsWith('/api/assistente/')) {\r
+        const emp = q.get('empresa') ?? ''; const comp = q.get('competencia') ?? '';\r
+        if (caminho === '/api/assistente/cte') return ok(notasDoCteConsultado(db, emp, q.get('n') ?? '')); // "qual nota está no CT-e x?"\r
+        if (caminho === '/api/assistente/triangular') return ok(operacoesTriangulares(db, emp, comp, q.get('nota') || undefined)); // operação triangular\r
+        if (caminho === '/api/assistente/por-cfop') return ok(notasPorCfop(db, emp, comp, q.get('cfop') || undefined)); // notas por CFOP\r
+        if (caminho === '/api/assistente/maiores') return ok(maioresNotas(db, emp, comp)); // maiores notas do mês\r
+        if (caminho === '/api/assistente/fora-do-mes') return ok(notasForaDoMes(db, emp, comp)); // notas com data em outro mês\r
+      }\r
+      if (caminho === '/api/assistente/erros-por-ncm') return ok(errosPorNcm(db, execucoes(db, p).auditoria)); // "quais NCM concentram mais erros?"\r
+      const mDi = /^\\/api\\/assistente\\/duimp\\/([0-9A-Za-z./-]+)$/.exec(caminho);\r
+      if (mDi) return ok(consultarDuimp(db, mDi[1] as string));\r
+      const mCls = /^\\/api\\/cclasstrib\\/(\\d{1,6})$/.exec(caminho);\r
+      if (mCls) return ok(classificacaoDoCClassTrib(db, mCls[1] as string)); // assistente: base legal do cClassTrib (web/nbs.ts)\r
+      const mNcm = /^\\/api\\/ncm\\/([\\d.]+)$/.exec(caminho);\r
+      if (mNcm) return ok(beneficioDoNcm(db, mNcm[1] as string)); // assistente: "o NCM x tem redução?" (web/nbs.ts)\r
+      const mNbs = /^\\/api\\/nbs\\/([\\d.]+)$/.exec(caminho);\r
+      if (mNbs) return ok(beneficioDoNbs(db, mNbs[1] as string)); // assistente: "o NBS x tem redução?" (web/nbs.ts)\r
+      if (caminho === '/api/painel/resumo') {\r
+        // Visão geral do topo do Painel (web/painel-resumo.ts): só lê, da apuração vigente do período.\r
+        const { apuracao, auditoria } = execucoes(db, p);\r
+        if (!apuracao) return ok(null);\r
+        return ok(resumoDoPainel(db, String(apuracao.empresa_cnpj), String(apuracao.competencia), { auditoria, servicos: (apuracao.execucao_servico_id as number | undefined) ?? null }));\r
+      }\r
+      if (caminho === '/api/creditos/oportunidades') {\r
+        // O que falta para liberar os créditos retidos (creditos/oportunidades.ts): só lê a análise da apuração.\r
+        const { apuracao, auditoria, credito } = execucoes(db, p);\r
+        return ok(credito ? oportunidadesDeCredito(db, { credito, auditoria, servicos: (apuracao?.execucao_servico_id as number | undefined) ?? null }) : null);\r
+      }\r
+      if (caminho === '/api/modelos/ajustes.csv') return { status: 200, arquivo: { nome: 'modelo-ajustes.csv', tipo: 'text/csv; charset=utf-8', bytes: new TextEncoder().encode(\`﻿\${MODELO_AJUSTES_CSV}\`) } };\r
+      if (caminho === '/api/entrada/novos') return ok(opcoes.caminhosLocais ? novosNaEntrada(db, opcoes.pastaEntradaPadrao) : null);\r
+      if (caminho === '/api/entrada') {\r
+        if (!opcoes.caminhosLocais) throw new ErroDeUso('a pasta de entrada só está disponível no aplicativo de desktop', 403);\r
+        const info = inspecionarEntrada(db, opcoes.pastaEntradaPadrao);\r
+        if (!info) throw new ErroDeUso('a pasta de entrada não está definida: escolha uma em Configurações');\r
+        return ok(info);\r
+      }\r
+      // SPED (etapa S2): cruzamento EFD ICMS/IPI × XML da empresa e competência; arquivo = versão escolhida (opcional).\r
+      if (caminho === '/api/sped/verificacoes') return ok(verificacoesDoPeriodo(db, q.get('empresa') ?? '', q.get('competencia') ?? '', q.get('efd') === 'contribuicoes' ? 'contribuicoes' : 'icms_ipi', Number(q.get('arquivo')) || undefined)); // etapa S4\r
+      if (caminho === '/api/sped/cruzamento') return ok((q.get('efd') === 'contribuicoes' ? cruzarContribuicoes : cruzarSped)(db, q.get('empresa') ?? '', q.get('competencia') ?? '', Number(q.get('arquivo')) || undefined));\r
+      // Índice da legislação (legislacao/indice.ts): arquivo à parte, só leitura; sem índice, a resposta diz que não está disponível.\r
+      if (caminho === '/api/legislacao/resumo') return ok(resumoIndice(abrirIndice()));\r
+      if (caminho === '/api/legislacao/buscar') { const ix = abrirIndice(); const tipo = q.get('tipo'); return ok(ix ? buscar(ix, q.get('q') ?? '', { pasta: q.get('pasta') || undefined, tipo: tipo === 'lei' || tipo === 'texto' || tipo === 'tabela' ? tipo : undefined, limite: Number(q.get('limite')) || 50 }) : { disponivel: false, total: 0, itens: [] }); }\r
+      if (caminho === '/api/legislacao/pesquisar') { // Fase 1: pesquisa em etapas; com a pergunta validada parecida da biblioteca, quando houver\r
+        const ix = abrirIndice();\r
+        if (!ix) return ok({ disponivel: false });\r
+        const r = pesquisar(ix, q.get('q') ?? '', { limite: Number(q.get('limite')) || 8 });\r
+        const v = validadaParecida(situacaoBiblioteca(ix, db), q.get('q') ?? '', r.achados);\r
+        return ok({ ...r, biblioteca: v ? { pergunta: v.pergunta, validadaPor: v.validadaPor, validadaEm: v.validadaEm } : null });\r
+      }\r
+      if (caminho === '/api/enquadramento') { // Consulta de enquadramento (E2): código ↔ tratamento e atividade → enquadramento, só fonte real\r
+        return ok(consultarEnquadramento(db, abrirIndice(), { tipo: (q.get('tipo') ?? '') as TipoConsulta | '', tributo: q.get('tributo') ?? '', texto: q.get('texto') ?? '', codigo: q.get('codigo') ?? '', data: q.get('data') ?? '' }));\r
+      }\r
+      if (caminho === '/api/biblioteca') { // biblioteca automática: perguntas do índice + situação (gerada, validada, pendente)\r
+        const ix = abrirIndice();\r
+        if (!ix) return ok({ disponivel: false, itens: [] });\r
+        const geradaEm = (ix.prepare("SELECT valor FROM meta WHERE chave = 'biblioteca_gerada_em'").get() as { valor: string } | undefined)?.valor ?? null;\r
+        const itens = situacaoBiblioteca(ix, db).map((i) => { const f = i.fontes[0] ?? ''; const k = f.slice(0, f.lastIndexOf(':')); return { ...i, vigencia: vigenciaDe(ix, { id: i.origemId, chaveNorma: k, artigo: f.slice(f.lastIndexOf(':') + 1), rotulo: i.origemRotulo }).resumo }; });\r
+        return ok({ geradaEm, itens });\r
+      }\r
+      if (caminho === '/api/legislacao/dispositivo') { const ix = abrirIndice(); const d = ix ? dispositivo(ix, Number(q.get('id'))) : null; if (!d) throw new ErroDeUso('dispositivo não encontrado no índice da legislação', 404); return ok(d); }\r
+      if (caminho === '/api/regras/resumo') return ok(regrasResumo(db));\r
+      if (caminho === '/api/regras') return ok(listaRegras(db, q));\r
+      if (caminho === '/api/ajustes') {\r
+        return ok(db.prepare('SELECT * FROM ajuste_apuracao WHERE (? IS NULL OR empresa_cnpj = ?) AND (? IS NULL OR competencia = ?) ORDER BY id DESC').all(q.get('empresa') || null, q.get('empresa') || null, q.get('competencia') || null, q.get('competencia') || null));\r
+      }\r
+      // Exportações CSV das listagens (todas as linhas do filtro, sem o limite de tela)\r
+      if (['/api/exportar/notas.csv', '/api/exportar/divergencias.csv', '/api/exportar/creditos.csv'].includes(caminho)) {\r
+        const todos: Pedido = { ...p, query: new URLSearchParams([...q.entries(), ['todos', '1']]) };\r
+        const { auditoria, credito } = execucoes(db, p);\r
+        if (caminho === '/api/exportar/notas.csv') {\r
+          const r = listaNotas(db, todos) as { notas: (NotaLinha & { status: string | null })[] };\r
+          return { status: 200, arquivo: arquivoCsv('notas.csv', gerarCsv([\r
+            { titulo: 'numero', valor: (n) => n.numero }, { titulo: 'serie', valor: (n) => n.serie }, { titulo: 'emissao', valor: (n) => n.dh_emissao }, { titulo: 'operacao', valor: (n) => n.papel },\r
+            { titulo: 'situacao_da_nota', valor: (n) => n.situacao }, { titulo: 'conferencia', valor: (n) => n.status ?? 'SEM_CONFERENCIA' },\r
+            { titulo: 'fornecedor_cliente', valor: (n) => (n.emit_cnpj === n.empresa_cnpj ? n.dest_nome : n.emit_nome) }, { titulo: 'natureza_da_operacao', valor: (n) => n.nat_op },\r
+            { titulo: 'itens', valor: (n) => n.itens }, { titulo: 'erros', valor: (n) => n.erros }, { titulo: 'alertas', valor: (n) => n.alertas }, { titulo: 'pendentes', valor: (n) => n.pendentes }, { titulo: 'chave', valor: (n) => n.chave },\r
+            { titulo: 'nota_de_terceiros', valor: (n) => (n.papel === 'entrada_terceiros' ? 'sim' : 'nao') },\r
+            { titulo: 'credito_situacao', valor: (n) => n.credito_situacao },\r
+            { titulo: 'ibs_destacado', valor: (n) => n.ibs_destacado, tipo: 'moeda' }, { titulo: 'ibs_creditado', valor: (n) => n.ibs_creditado, tipo: 'moeda' }, { titulo: 'ibs_sem_credito', valor: (n) => n.ibs_sem_credito, tipo: 'moeda' },\r
+            { titulo: 'cbs_destacada', valor: (n) => n.cbs_destacada, tipo: 'moeda' }, { titulo: 'cbs_creditada', valor: (n) => n.cbs_creditada, tipo: 'moeda' }, { titulo: 'cbs_sem_credito', valor: (n) => n.cbs_sem_credito, tipo: 'moeda' },\r
+          ], r.notas)) };\r
+        }\r
+        if (caminho === '/api/exportar/divergencias.csv') {\r
+          const r = divergencias(db, todos) as { itens: Linha[] };\r
+          if (!auditoria) throw new ErroDeUso('execute a apuração antes de exportar');\r
+          return { status: 200, arquivo: arquivoCsv('divergencias.csv', gerarCsv([\r
+            { titulo: 'situacao', valor: (a) => a.status }, { titulo: 'nf', valor: (a) => a.numero }, { titulo: 'fornecedor_cliente', valor: (a) => (a.emit_cnpj === a.empresa_cnpj ? a.dest_nome : a.emit_nome) },\r
+            { titulo: 'item', valor: (a) => a.n_item }, { titulo: 'produto', valor: (a) => a.x_prod }, { titulo: 'campo', valor: (a) => a.campo },\r
+            { titulo: 'valor_informado', valor: (a) => a.valor_informado, tipo: 'moeda' }, { titulo: 'valor_esperado', valor: (a) => a.valor_esperado, tipo: 'moeda' }, { titulo: 'diferenca', valor: (a) => a.diferenca, tipo: 'moeda' },\r
+            { titulo: 'tipo', valor: (a) => a.codigo }, { titulo: 'motivo', valor: (a) => a.motivo }, { titulo: 'fundamentacao', valor: (a) => a.fundamentacao }, { titulo: 'sugestao', valor: (a) => a.sugestao },\r
+            { titulo: 'regra', valor: (a) => a.regra_ref }, { titulo: 'chave', valor: (a) => a.chave },\r
+          ], r.itens)) };\r
+        }\r
+        const r = creditos(db, todos) as { itens: (Linha & { condicoes: string[] })[] };\r
+        if (!credito) throw new ErroDeUso('execute a apuração antes de exportar');\r
+        return { status: 200, arquivo: arquivoCsv('creditos.csv', gerarCsv([\r
+          { titulo: 'classe', valor: (c) => c.classe }, { titulo: 'nf', valor: (c) => c.numero }, { titulo: 'fornecedor', valor: (c) => (c.emit_cnpj === c.empresa_cnpj ? c.dest_nome : c.emit_nome) },\r
+          { titulo: 'item', valor: (c) => c.n_item }, { titulo: 'produto', valor: (c) => c.x_prod }, { titulo: 'ncm', valor: (c) => c.ncm },\r
+          { titulo: 'ibs_destacado', valor: (c) => c.valor_ibs, tipo: 'moeda' }, { titulo: 'cbs_destacada', valor: (c) => c.valor_cbs, tipo: 'moeda' },\r
+          { titulo: 'credito_ibs', valor: (c) => c.credito_ibs, tipo: 'moeda' }, { titulo: 'credito_cbs', valor: (c) => c.credito_cbs, tipo: 'moeda' },\r
+          { titulo: 'motivo', valor: (c) => c.motivo }, { titulo: 'condicoes', valor: (c) => c.condicoes.join(' | ') }, { titulo: 'fundamentacao', valor: (c) => c.fundamentacao },\r
+          { titulo: 'regime', valor: (c) => c.regime }, { titulo: 'chave', valor: (c) => c.chave },\r
+          { titulo: 'nota_de_terceiros', valor: (c) => (c.papel === 'entrada_terceiros' ? 'sim' : 'nao') }, { titulo: 'erros_na_nota', valor: (c) => c.nota_erros },\r
+        ], r.itens)) };\r
+      }\r
+      // Exportações em Excel\r
+      if (caminho === '/api/exportar/taxcel.xlsx') {\r
+        const chave = q.get('chave') || '';\r
+        if (chave && !/^\\d{44}$/.test(chave)) throw new ErroDeUso('chave de acesso inválida');\r
+        const empresa = q.get('empresa') || undefined;\r
+        const competencia = q.get('competencia') || undefined;\r
+        const operacao = q.get('operacao') || undefined;\r
+        if (operacao && !(OPERACOES_TAXCEL as readonly string[]).includes(operacao)) throw new ErroDeUso('operação inválida: use saidas, entradas ou separadas');\r
+        const rotuloOperacao = operacao === 'saidas' ? 'Saidas-' : operacao === 'entradas' ? 'Entradas-' : operacao === 'separadas' ? 'Entradas-e-Saidas-' : '';\r
+        const nome = chave ? \`Taxcel-NF\${chave.slice(25, 34)}.xlsx\` : \`Taxcel-\${rotuloOperacao}\${competencia ?? 'todas'}.xlsx\`;\r
+        try {\r
+          return await comArquivoTemporario((c) => exportarTaxcel(db, c, { empresa, competencia, chaves: chave ? [chave] : undefined, operacao: operacao as OperacaoTaxcel | undefined }).then(() => undefined), nome);\r
+        } catch (e) {\r
+          if (e instanceof Error && e.message.startsWith('nenhuma nota')) throw new ErroDeUso(e.message, 404);\r
+          throw e;\r
+        }\r
+      }\r
+      const { apuracao, auditoria, credito } = execucoes(db, p);\r
+      if (caminho === '/api/exportar/apuracao.xlsx') {\r
+        if (!apuracao) throw new ErroDeUso('execute a apuração antes de exportar');\r
+        return comArquivoTemporario((c) => relatorioApuracao(db, c, apuracao.id as number), \`Apuracao-\${apuracao.competencia}.xlsx\`);\r
+      }\r
+      if (caminho === '/api/exportar/auditoria.xlsx') {\r
+        if (!auditoria) throw new ErroDeUso('execute a apuração antes de exportar');\r
+        return comArquivoTemporario((c) => relatorioAuditoria(db, c, auditoria), \`Auditoria-\${apuracao?.competencia ?? ''}.xlsx\`);\r
+      }\r
+      if (caminho === '/api/exportar/sped.xlsx') return comArquivoTemporario((c) => relatorioSped(db, q.get('empresa') ?? '', q.get('competencia') ?? '', c, Number(q.get('arquivo')) || undefined, q.get('efd') === 'contribuicoes' ? 'contribuicoes' : 'icms_ipi'), \`SPED-x-XML-\${q.get('competencia') ?? ''}.xlsx\`);\r
+      if (caminho === '/api/exportar/creditos.xlsx') {\r
+        if (!credito) throw new ErroDeUso('execute a apuração antes de exportar');\r
+        return comArquivoTemporario((c) => relatorioCreditos(db, c, credito), \`Creditos-\${apuracao?.competencia ?? ''}.xlsx\`);\r
+      }\r
+      if (caminho === '/api/exportar/conferencia-fontes.xlsx') {\r
+        const c = conferencia.fontes;\r
+        if (!c) throw new ErroDeUso('faça a conferência das fontes antes de exportar');\r
+        return comArquivoTemporario((arq) => relatorioFontes(c.resultados, arq, c.pasta), 'Conferencia-das-fontes.xlsx');\r
+      }\r
+      if (caminho === '/api/exportar/conferencia-tabelas.xlsx') {\r
+        const c = conferencia.tabelas;\r
+        if (!c) throw new ErroDeUso('faça a conferência das tabelas antes de exportar');\r
+        return comArquivoTemporario((arq) => relatorioTabelas(c.resultado, arq, c.pasta), 'Conferencia-das-tabelas.xlsx');\r
+      }\r
+      const mn = /^\\/api\\/exportar\\/nota\\/(\\d{44})\\.xlsx$/.exec(caminho);\r
+      if (mn) {\r
+        if (!auditoria) throw new ErroDeUso('execute a apuração antes de exportar');\r
+        return comArquivoTemporario((c) => relatorioNota(db, mn[1] as string, c, auditoria), \`Nota-\${(mn[1] as string).slice(25, 34)}.xlsx\`);\r
+      }\r
+      throw new ErroDeUso('rota não encontrada', 404);\r
+    }\r
+\r
+    if (metodo !== 'POST') throw new ErroDeUso('método não suportado', 405);\r
+    const corpo = corpoObjeto(p);\r
+\r
+    // Conferências com os documentos oficiais: só leem (PDFs e planilhas da pasta escolhida no diálogo nativo) e nada mudam no banco,\r
+    // por isso ficam fora do registro de operações. Não verificam nem validam nada.\r
+    if (caminho === '/api/regras/conferir-fontes' || caminho === '/api/regras/conferir-tabelas') {\r
+      const sel = selecaoLocal(corpo, Boolean(opcoes.caminhosLocais));\r
+      if (sel.modo !== 'pasta') throw new ErroDeUso('escolha a pasta onde estão os documentos oficiais (PDFs e planilhas)');\r
+      const pasta = sel.caminhos[0] as string;\r
+      if (caminho === '/api/regras/conferir-fontes') {\r
+        const resultados = await conferirFontes(db, { pasta });\r
+        conferencia.fontes = { resultados, pasta };\r
+        const porSituacao: Record<string, number> = {};\r
+        for (const r of resultados) porSituacao[r.situacao] = (porSituacao[r.situacao] ?? 0) + 1;\r
+        return ok({ porSituacao, resultados: resultados.map((r) => ({ ...r, rotulo: ROTULO_SITUACAO[r.situacao], orientacao: ORIENTACAO[r.situacao] })) });\r
+      }\r
+      const resultado = await conferirTabelas(db, { pasta });\r
+      conferencia.tabelas = { resultado, pasta };\r
+      return ok({ ...resultado, rotulosSituacao: ROTULO_SITUACAO });\r
+    }\r
+\r
+    // Validação da biblioteca automática: só o responsável, só inclusões (o histórico fica).\r
+    if (caminho === '/api/biblioteca/validar') {\r
+      const ix = abrirIndice();\r
+      if (!ix) throw new ErroDeUso('o índice da legislação não está disponível', 409);\r
+      const situacao = texto(corpo, 'situacao');\r
+      if (situacao !== 'validada' && situacao !== 'pendente') throw new ErroDeUso('situação deve ser "validada" ou "pendente"');\r
+      try { return ok({ id: registrarValidacao(ix, db, { chave: texto(corpo, 'chave'), situacao, responsavel: texto(corpo, 'responsavel'), observacao: texto(corpo, 'observacao', false) || null }) }); }\r
+      catch (e) { throw new ErroDeUso((e as Error).message); }\r
+    }\r
+\r
+    // Avaliação da resposta do assistente (Fase 2): tabela só de inclusões, fora do registro de operações (não muda dados fiscais).\r
+    if (caminho === '/api/assistente/avaliacao') {\r
+      const avaliacao = texto(corpo, 'avaliacao');\r
+      if (avaliacao !== 'util' && avaliacao !== 'incompleta') throw new ErroDeUso('avaliação deve ser "util" ou "incompleta"');\r
+      const grau = texto(corpo, 'grau', false) || null;\r
+      if (grau && !['completa', 'parcial', 'insuficiente', 'divergente'].includes(grau)) throw new ErroDeUso('grau inválido');\r
+      const pergunta = texto(corpo, 'pergunta').slice(0, 500);\r
+      const r = db.prepare('INSERT INTO assistente_avaliacao (pergunta, avaliacao, grau, dispositivos, comentario) VALUES (?, ?, ?, ?, ?)')\r
+        .run(pergunta, avaliacao, grau, (texto(corpo, 'dispositivos', false) || '').slice(0, 2000) || null, (texto(corpo, 'comentario', false) || '').slice(0, 1000) || null);\r
+      return ok({ id: Number(r.lastInsertRowid) });\r
+    }\r
+\r
+    const executar = async (): Promise<Resposta> => {\r
+    switch (caminho) {\r
+      case '/api/apurar': {\r
+        // O schema das NFS-e e dos CT-e é validado antes (assíncrono); a apuração em si é síncrona.\r
+        await validarXsdServicos(db, { empresa: texto(corpo, 'empresa', false) || undefined, competencia: texto(corpo, 'competencia', false) || undefined });\r
+        const r = apurar(db, {\r
+          empresa: texto(corpo, 'empresa', false) || undefined, competencia: texto(corpo, 'competencia', false) || undefined, aceitarRascunho: corpo.rascunho === true,\r
+          saldoAnteriorIbs: texto(corpo, 'saldoAnteriorIbs', false) || undefined, saldoAnteriorCbs: texto(corpo, 'saldoAnteriorCbs', false) || undefined,\r
+        });\r
+        return ok(r);\r
+      }\r
+      case '/api/schema/validar-pendentes':\r
+        // Documentos que nunca passaram pelo schema (dados/schema-pendente.ts): só grava o resultado da validação; os achados vêm na próxima conferência.\r
+        return ok(await validarPendentesDeSchema(db));\r
+      case '/api/servicos/conferir': {\r
+        // Conferência dos valores das NFS-e e dos CT-e: só grava a execução e os achados; não mexe nas notas, nos créditos nem na apuração.\r
+        const r = await auditarServicos(db, { empresa: texto(corpo, 'empresa', false) || undefined, competencia: texto(corpo, 'competencia', false) || undefined, aceitarRascunho: corpo.rascunho === true });\r
+        reabrirCorrigidasQueReapareceram(db, null, null, r.execucaoId); // andamento: "corrigido" que reaparece volta para pendente\r
+        return ok(r);\r
+      }\r
+      case '/api/importar/xml': {\r
+        const arq = corpo.arquivos;\r
+        if (!Array.isArray(arq) || arq.length === 0) throw new ErroDeUso('envie ao menos um arquivo');\r
+        const itens = arq.map((a) => {\r
+          const o = a as Record<string, unknown>;\r
+          return { nome: String(o.nome ?? 'arquivo.xml'), xml: String(o.conteudo ?? '') };\r
+        });\r
+        return ok(await importarXmls(db, itens, { empresa: texto(corpo, 'empresa', false) || undefined, modoEmpresas: 'por-nota' }));\r
+      }\r
+      case '/api/importar/taxcel': {\r
+        const arq = corpo.arquivos;\r
+        if (!Array.isArray(arq) || arq.length === 0) throw new ErroDeUso('envie ao menos uma planilha');\r
+        if (corpo.confirmoAutorizadas !== true) throw new ErroDeUso('confirme que as notas da planilha são autorizadas e não canceladas');\r
+        const itens = arq.map((a) => {\r
+          const o = a as Record<string, unknown>;\r
+          return { nome: String(o.nome ?? 'planilha.xlsx'), bytes: new Uint8Array(Buffer.from(String(o.base64 ?? ''), 'base64')) };\r
+        });\r
+        return ok(await importarTaxcelEmMemoria(db, itens, { empresa: texto(corpo, 'empresa', false) || undefined, confirmadoPor: texto(corpo, 'por'), modoEmpresas: 'por-nota' }));\r
+      }\r
+      case '/api/importar/pasta':\r
+        return ok(await importarPasta(db, texto(corpo, 'pasta'), { empresa: texto(corpo, 'empresa', false) || undefined, modoEmpresas: 'por-nota' }));\r
+      case '/api/sped/upload': {\r
+        // Arquivos .txt do SPED escolhidos na tela (versão do navegador, que não tem pasta de entrada). Mesma gravação da leitura da pasta.\r
+        const arq = corpo.arquivos;\r
+        if (!Array.isArray(arq) || arq.length === 0) throw new ErroDeUso('envie ao menos um arquivo');\r
+        const itens = arq.map((a) => {\r
+          const o = a as Record<string, unknown>;\r
+          return { nome: String(o.nome ?? 'sped.txt'), bytes: new Uint8Array(Buffer.from(String(o.base64 ?? ''), 'base64')), modificadoEm: typeof o.modificadoEm === 'string' ? o.modificadoEm : null };\r
+        });\r
+        return ok(importarSpedsEmMemoria(db, itens));\r
+      }\r
+      case '/api/duimp/upload': {\r
+        const arq = corpo.arquivos;\r
+        if (!Array.isArray(arq) || arq.length === 0) throw new ErroDeUso('envie ao menos um arquivo');\r
+        const itens = arq.map((a) => {\r
+          const o = a as Record<string, unknown>;\r
+          return { nome: String(o.nome ?? 'arquivo.pdf'), bytes: new Uint8Array(Buffer.from(String(o.base64 ?? ''), 'base64')) };\r
+        });\r
+        return ok(await importarDuimpsEmMemoria(db, itens));\r
+      }\r
+      case '/api/pdfs/indexar': {\r
+        if (!opcoes.caminhosLocais) throw new ErroDeUso('a pasta de entrada só está disponível no aplicativo de desktop', 403);\r
+        const p = pastaDeEntrada(db, opcoes.pastaEntradaPadrao);\r
+        if (!p) throw new ErroDeUso('a pasta de entrada não está definida: escolha uma em Configurações');\r
+        if (!existsSync(p.pasta)) throw new ErroDeUso(\`a pasta de entrada não existe: \${p.pasta}\`);\r
+        const { caminhosDeNotas: _c, ...r } = await indexarPdfsDeNotas(db, p.pasta);\r
+        void _c;\r
+        return ok(r);\r
+      }\r
+      case '/api/duimp/pasta':\r
+        return ok(await importarDuimps(db, texto(corpo, 'pasta')));\r
+      // ---- importações por seleção local (diálogo nativo). Com "simular", roda sobre uma cópia do banco e nada é gravado. ----\r
+      case '/api/entrada/importar': {\r
+        if (!opcoes.caminhosLocais) throw new ErroDeUso('a pasta de entrada só está disponível no aplicativo de desktop', 403);\r
+        const p = pastaDeEntrada(db, opcoes.pastaEntradaPadrao);\r
+        if (!p) throw new ErroDeUso('a pasta de entrada não está definida: escolha uma em Configurações');\r
+        const r = await registrandoAndamento(() => importarEntrada(db, p.pasta, { simular: corpo.simular === true }));\r
+        registrarOperacao(db, { origem: 'app', acao: ACAO_LEITURA_ENTRADA, alvo: p.pasta, resultado: 'ok', detalhe: { simulado: corpo.simular === true, importados: r.xml?.importados ?? 0 } }); // marca o "desde" da pasta vigiada\r
+        return ok({ ...r, importados: r.xml?.importados ?? 0, duimpsImportadas: r.duimp?.importados ?? 0 });\r
+      }\r
+      case '/api/importar/xml-caminhos': {\r
+        const sel = selecaoLocal(corpo, Boolean(opcoes.caminhosLocais));\r
+        const simular = corpo.simular === true;\r
+        const empresa = texto(corpo, 'empresa', false) || undefined;\r
+        const rodar = async (alvo: DatabaseSync) => {\r
+          if (sel.modo === 'pasta') return importarPasta(alvo, sel.caminhos[0] as string, { empresa, modoEmpresas: 'por-nota' });\r
+          const { arquivos, falhas } = await lerArquivosParaImportar(sel.caminhos, (c) => basename(c));\r
+          return importarComFalhas(alvo, arquivos, falhas, { empresa, modoEmpresas: 'por-nota' });\r
+        };\r
+        const rel = await registrandoAndamento(() => (simular ? simularEmCopia(db, rodar) : rodar(db)));\r
+        return ok({ ...rel, simulado: simular });\r
+      }\r
+      case '/api/importar/taxcel-caminhos': {\r
+        const sel = selecaoLocal(corpo, Boolean(opcoes.caminhosLocais));\r
+        if (corpo.confirmoAutorizadas !== true) throw new ErroDeUso('confirme que as notas da planilha são autorizadas e não canceladas');\r
+        const simular = corpo.simular === true;\r
+        const op = { empresa: texto(corpo, 'empresa', false) || undefined, confirmadoPor: texto(corpo, 'por'), modoEmpresas: 'por-nota' as const };\r
+        const rodar = (alvo: DatabaseSync) => (sel.modo === 'pasta'\r
+          ? importarTaxcelPasta(alvo, sel.caminhos[0] as string, op)\r
+          : importarTaxcel(alvo, sel.caminhos.map((c) => ({ nome: basename(c), caminho: c })), op));\r
+        const rel = simular ? await simularEmCopia(db, rodar) : await rodar(db);\r
+        return ok({ ...rel, simulado: simular });\r
+      }\r
+      case '/api/duimp/caminhos': {\r
+        const sel = selecaoLocal(corpo, Boolean(opcoes.caminhosLocais));\r
+        const simular = corpo.simular === true;\r
+        const rodar = async (alvo: DatabaseSync) => (sel.modo === 'pasta'\r
+          ? importarDuimps(alvo, sel.caminhos[0] as string)\r
+          : importarDuimpsEmMemoria(alvo, sel.caminhos.map((c) => ({ nome: basename(c), bytes: new Uint8Array(readFileSync(c)) }))));\r
+        const rel = simular ? await simularEmCopia(db, rodar) : await rodar(db);\r
+        return ok({ ...rel, simulado: simular });\r
+      }\r
+      case '/api/regras/importar-tabela': {\r
+        const sel = selecaoLocal(corpo, Boolean(opcoes.caminhosLocais));\r
+        if (sel.modo !== 'arquivos' || sel.caminhos.length !== 1) throw new ErroDeUso('escolha uma única planilha .xlsx da tabela oficial');\r
+        const tipo = texto(corpo, 'tipo');\r
+        if (!ehTipoTabela(tipo)) throw new ErroDeUso(\`tipo de tabela desconhecido: "\${tipo}" (use \${Object.keys(TABELAS_OFICIAIS).join(', ')})\`);\r
+        const simular = corpo.simular === true;\r
+        const por = texto(corpo, 'por');\r
+        const arquivo = await converterTabelaOficial(tipo, sel.caminhos[0] as string, texto(corpo, 'versao'));\r
+        const rodar = (alvo: DatabaseSync) => importarDados(alvo, arquivo, basename(sel.caminhos[0] as string), por);\r
+        const rel = simular ? await simularEmCopia(db, rodar) : rodar(db);\r
+        return ok({ ...rel, tipo, nomeTabela: TABELAS_OFICIAIS[tipo].nome, fontesNoArquivo: arquivo.fontes?.length ?? 0, regrasNoArquivo: arquivo.regras?.length ?? 0, simulado: simular });\r
+      }\r
+      case '/api/ajustes/lote': {\r
+        const sel = selecaoLocal(corpo, Boolean(opcoes.caminhosLocais));\r
+        if (sel.modo !== 'arquivos' || sel.caminhos.length !== 1) throw new ErroDeUso('escolha um único arquivo CSV');\r
+        const simular = corpo.simular === true;\r
+        const csv = readFileSync(sel.caminhos[0] as string, 'utf8');\r
+        const op = { empresa: texto(corpo, 'empresa', false) || undefined, por: texto(corpo, 'por') };\r
+        const rodar = (alvo: DatabaseSync) => importarAjustesCsv(alvo, csv, op);\r
+        const rel = simular ? await simularEmCopia(db, rodar) : rodar(db);\r
+        return ok({ ...rel, simulado: simular });\r
+      }\r
+      case '/api/regras/verificar-fonte':\r
+        verificarFonte(db, texto(corpo, 'id'), texto(corpo, 'por'));\r
+        return ok({ ok: true });\r
+      case '/api/regras/validar-fonte':\r
+        return ok(validarPorFonte(db, texto(corpo, 'id'), texto(corpo, 'por')));\r
+      case '/api/regras/validar':\r
+        validarRegra(db, Number(corpo.id), texto(corpo, 'por'));\r
+        return ok({ ok: true });\r
+      case '/api/regras/revogar':\r
+        revogarRegra(db, Number(corpo.id), texto(corpo, 'por'), texto(corpo, 'motivo'));\r
+        return ok({ ok: true });\r
+      case '/api/ajustes': {\r
+        const id = adicionarAjuste(db, {\r
+          empresa: texto(corpo, 'empresa'), competencia: texto(corpo, 'competencia'), tributo: texto(corpo, 'tributo').toUpperCase() as NovoAjuste['tributo'], valor: texto(corpo, 'valor'),\r
+          tipo: texto(corpo, 'tipo'), descricao: texto(corpo, 'descricao'), fundamentacao: texto(corpo, 'fundamentacao'), por: texto(corpo, 'por'),\r
+        });\r
+        return ok({ id });\r
+      }\r
+      case '/api/declarada/informar': {\r
+        // Só anota o que foi declarado, para comparar; não muda o cálculo (nem em competência fechada).\r
+        try { return ok({ id: informarDeclarada(db, { empresa: texto(corpo, 'empresa'), competencia: texto(corpo, 'competencia'), valores: (corpo.valores ?? {}) as never, origem: texto(corpo, 'origem', false), observacao: texto(corpo, 'observacao', false), por: texto(corpo, 'por') }) }); }\r
+        catch (e) { throw e instanceof ErroDeUso ? e : new ErroDeUso((e as Error).message); }\r
+      }\r
+      case '/api/ocorrencias/marcar': {\r
+        // Andamento das divergências: só anota o status de trabalho; não muda achados, créditos nem apuração (nem em competência fechada).\r
+        try { return ok(marcarOcorrencias(db, { itens: corpo.itens as never, status: texto(corpo, 'status'), motivo: texto(corpo, 'motivo', false), por: texto(corpo, 'por') })); }\r
+        catch (e) { throw e instanceof ErroDeUso ? e : new ErroDeUso((e as Error).message); }\r
+      }\r
+      case '/api/ajustes/revogar':\r
+        revogarAjuste(db, Number(corpo.id), texto(corpo, 'por'), texto(corpo, 'motivo'));\r
+        return ok({ ok: true });\r
+      default:\r
+        throw new ErroDeUso('rota não encontrada', 404);\r
+    }\r
+    };\r
+\r
+    // Toda ação que muda dados fica no registro de operações (só contagens, nunca conteúdo fiscal).\r
+    const acao = \`web.\${caminho.replace(/^\\/api\\//, '').replaceAll('/', '.')}\`;\r
+    try {\r
+      const r = await executar();\r
+      const json = 'json' in r ? (r.json as Record<string, unknown> | null) : null;\r
+      if (json && json.simulado === true) return r; // pré-validação: nada mudou, nada a registrar\r
+      const contagens = json && typeof json === 'object' ? Object.fromEntries(Object.entries(json).filter(([, v]) => typeof v === 'number')) : undefined;\r
+      registrarOperacao(db, { origem: 'web', acao, resultado: 'ok', detalhe: contagens });\r
+      return r;\r
+    } catch (e) {\r
+      if (!(e instanceof ErroDeUso && (e.status === 404 || e.status === 405))) registrarOperacao(db, { origem: 'web', acao, resultado: 'erro', mensagem: (e as Error).message.slice(0, 300) });\r
+      throw e;\r
+    }\r
+  };\r
+}\r
 `,"../../packages/nucleo/src/web/ausentes.ts":`import type { DatabaseSync } from 'node:sqlite';\r
 import { chaveOriginal, refsDaNota } from '../apuracao/devolucoes.ts';\r
 import type { Documento } from '../dominio/documento.ts';\r
@@ -77283,4 +77310,4 @@ alterado para tamanho variavel 1-4. (NT2011/004)</xs:documentation>
     }
   ]
 }
-`})],i=/* @__PURE__ */ new Map;for(let e of r)for(let[t,n]of Object.entries(e))i.set(`/nucleo/`+t.split(`/packages/nucleo/`)[1],n);function a(e){let t=e instanceof URL?decodeURIComponent(e.pathname):String(e);t=t.replace(/\\/g,`/`);let n=t.indexOf(`/nucleo/`);return n>=0?t.slice(n):t}const o=/* @__PURE__ */ new Map,s=e=>typeof e==`string`?new TextEncoder().encode(e):e instanceof Uint8Array?e:new Uint8Array(e);let c=0;function l(e,t){let n=o.get(a(e));if(n)return typeof t==`string`||t&&typeof t==`object`&&`encoding`in t?new TextDecoder().decode(n):n;let r=i.get(a(e));if(r===void 0)throw Error(`arquivo não disponível no navegador: ${String(e)}`);return r}function u(e){if(t(String(e instanceof URL?e.pathname:e)))return!0;let n=a(e);return o.has(n)?!0:i.has(n)||[...i.keys()].some(e=>e.startsWith(n.replace(/\/$/,``)+`/`))}function d(e){let t=a(e).replace(/\/$/,``)+`/`;return[...new Set([...i.keys()].filter(e=>e.startsWith(t)).map(e=>e.slice(t.length).split(`/`)[0]))]}function f(e){let t=a(e),n=i.has(t);if(!n&&!u(t))throw Error(`não existe: ${t}`);return{isFile:()=>n,isDirectory:()=>!n,size:n?i.get(t).length:0,mtimeMs:0,mtime:/* @__PURE__ */ new Date(0)}}const p=e=>()=>{throw Error(`${e}: não disponível no navegador`)};function m(e,t){o.set(a(e),s(t))}const h=()=>void 0;function g(e){return`${e}${++c}`}function _(e){let t=a(e);for(let e of[...o.keys()])(e===t||e.startsWith(t+`/`))&&o.delete(e)}const v=p(`copiar arquivo`),y=p(`renomear arquivo`),b={readFile:async(e,t)=>l(e,t),writeFile:async(e,t)=>m(e,t)};b.readFile;const x=b.writeFile,S=e=>e.replace(/\\/g,`/`);function C(e){let t=S(e).startsWith(`/`),n=[];for(let t of S(e).split(`/`))t&&t!==`.`&&(t===`..`?n.pop():n.push(t));return(t?`/`:``)+n.join(`/`)}const w=(...e)=>C(e.filter(Boolean).join(`/`)),ee=(...e)=>C(`/`+e.filter(Boolean).join(`/`)),T=(e,t)=>{let n=S(e).split(`/`).filter(Boolean).pop()??``;return t&&n.endsWith(t)?n.slice(0,-t.length):n},E=e=>{let t=S(e).split(`/`);return t.pop(),t.join(`/`)||`/`},D=(e,t)=>{let n=C(e).split(`/`),r=C(t).split(`/`);for(;n.length&&r.length&&n[0]===r[0];)n.shift(),r.shift();return[...n.map(()=>`..`),...r].join(`/`)},O=e=>()=>{throw Error(`${e} não existe no navegador`)},k=()=>`/tmp`,A=()=>({username:`navegador`}),j=e=>decodeURIComponent(new URL(String(e)).pathname),M=O(`gzipSync`),N=O(`gunzipSync`);function P(e){let t=e.location();return t&&t!==`:memory:`?t:null}const F=e=>e.replace(/[^A-Za-z0-9._-]+/g,`-`).replace(/^-+|-+$/g,``).slice(0,60)||`backup`;function I(e,t,n,r={}){let i=(/* @__PURE__ */ new Date()).toISOString().replace(/[-:.]/g,``),a=w(t,`apuracao-${F(n)}-${i}.db`);for(let e=2;u(a)||u(`${a}.gz`);e++)a=w(t,`apuracao-${F(n)}-${i}-${e}.db`);return e.exec(`VACUUM INTO '${a.replaceAll(`'`,`''`)}'`),r.compactar?L(a):a}function L(e){if(e.endsWith(`.gz`))return e;let t=`${e}.gz`,n=`${t}.tmp`;try{let r=l(e),i=M(r,{level:6});if(!N(i).equals(r))throw Error(`o backup compactado não voltou igual ao original`);m(n,i),y(n,t)}catch(e){throw _(n,{force:!0}),e}return _(e,{force:!0}),t}function te(e,t){if(!e.endsWith(`.gz`))return t(e);let n=g(w(k(),`apuracao-backup-`));try{let r=w(n,`backup.db`);return m(r,N(l(e))),t(r)}finally{_(n,{recursive:!0,force:!0})}}function ne(e){return te(e,e=>{let t=new n(e,{readOnly:!0});try{let e=t.prepare(`PRAGMA integrity_check`).all().map(e=>e.integrity_check),n=t.prepare(`PRAGMA user_version`).get().user_version;return{integro:e.length===1&&e[0]===`ok`,versaoEsquema:n,detalhe:e.join(`; `)}}finally{t.close()}})}function re(e){return u(e)?d(e).filter(e=>/^apuracao-.*\.db(\.gz)?$/.test(e)).map(t=>{let n=f(w(e,t));return{arquivo:w(e,t),tamanho:n.size,criadoEm:n.mtime.toISOString()}}).sort((e,t)=>t.criadoEm.localeCompare(e.criadoEm)):[]}const ie=new TextEncoder,R=e=>typeof e==`string`?ie.encode(e):e instanceof Uint8Array?e:new Uint8Array(e),z=(e,t)=>e>>>t|e<<32-t,B=(e,t)=>e<<t|e>>>32-t,V=new Uint32Array([1116352408,1899447441,3049323471,3921009573,961987163,1508970993,2453635748,2870763221,3624381080,310598401,607225278,1426881987,1925078388,2162078206,2614888103,3248222580,3835390401,4022224774,264347078,604807628,770255983,1249150122,1555081692,1996064986,2554220882,2821834349,2952996808,3210313671,3336571891,3584528711,113926993,338241895,666307205,773529912,1294757372,1396182291,1695183700,1986661051,2177026350,2456956037,2730485921,2820302411,3259730800,3345764771,3516065817,3600352804,4094571909,275423344,430227734,506948616,659060556,883997877,958139571,1322822218,1537002063,1747873779,1955562222,2024104815,2227730452,2361852424,2428436474,2756734187,3204031479,3329325298]);function H(e){let t=e.length,n=Math.ceil((t+9)/64)*64,r=new Uint8Array(n);r.set(e),r[t]=128;let i=new DataView(r.buffer);return i.setUint32(n-8,Math.floor(t/536870912)),i.setUint32(n-4,t*8>>>0),r}function U(e){let t=H(e),n=new DataView(t.buffer),r=/* @__PURE__ */ new Uint32Array(64),i=new Uint32Array([1779033703,3144134277,1013904242,2773480762,1359893119,2600822924,528734635,1541459225]);for(let e=0;e<t.length;e+=64){for(let t=0;t<16;t++)r[t]=n.getUint32(e+t*4);for(let e=16;e<64;e++){let t=z(r[e-15],7)^z(r[e-15],18)^r[e-15]>>>3,n=z(r[e-2],17)^z(r[e-2],19)^r[e-2]>>>10;r[e]=r[e-16]+t+r[e-7]+n>>>0}let[t,a,o,s,c,l,u,d]=i;for(let e=0;e<64;e++){let n=d+(z(c,6)^z(c,11)^z(c,25))+(c&l^~c&u)+V[e]+r[e]>>>0,i=(z(t,2)^z(t,13)^z(t,22))+(t&a^t&o^a&o)>>>0;d=u,u=l,l=c,c=s+n>>>0,s=o,o=a,a=t,t=n+i>>>0}i[0]+=t,i[1]+=a,i[2]+=o,i[3]+=s,i[4]+=c,i[5]+=l,i[6]+=u,i[7]+=d}let a=/* @__PURE__ */ new Uint8Array(32),o=new DataView(a.buffer);return i.forEach((e,t)=>o.setUint32(t*4,e)),a}function W(e){let t=H(e),n=new DataView(t.buffer),r=/* @__PURE__ */ new Uint32Array(80),i=new Uint32Array([1732584193,4023233417,2562383102,271733878,3285377520]);for(let e=0;e<t.length;e+=64){for(let t=0;t<16;t++)r[t]=n.getUint32(e+t*4);for(let e=16;e<80;e++)r[e]=B(r[e-3]^r[e-8]^r[e-14]^r[e-16],1);let[t,a,o,s,c]=i;for(let e=0;e<80;e++){let[n,i]=e<20?[a&o|~a&s,1518500249]:e<40?[a^o^s,1859775393]:e<60?[a&o|a&s|o&s,2400959708]:[a^o^s,3395469782],l=B(t,5)+n+c+i+r[e]>>>0;c=s,s=o,o=B(a,30)>>>0,a=t,t=l}i[0]+=t,i[1]+=a,i[2]+=o,i[3]+=s,i[4]+=c}let a=/* @__PURE__ */ new Uint8Array(20),o=new DataView(a.buffer);return i.forEach((e,t)=>o.setUint32(t*4,e)),a}function G(e){let t=[],n={update(e){return t.push(R(e)),n},digest(n){let r=t.reduce((e,t)=>e+t.length,0),i=new Uint8Array(r),a=0;for(let e of t)i.set(e,a),a+=e.length;return[...e===`sha1`?W(i):e===`sha256`?U(i):(()=>{throw Error(`hash ${e} não disponível`)})()].map(e=>e.toString(16).padStart(2,`0`)).join(``)}};return n}const K=JSON.parse(l(new URL(`../package.json`,`file:///nucleo/src/versao.ts`),`utf8`)).version;let q=null;function J(){if(q)return q;let e=j(new URL(`./`,`file:///nucleo/src/versao.ts`)),t=[],n=e=>{for(let r of d(e)){let i=w(e,r);f(i).isDirectory()?n(i):/\.(ts|js)$/.test(r)&&!r.endsWith(`.d.ts`)&&t.push(i)}};n(e);let r=G(`sha256`);for(let n of t.sort())r.update(n.slice(e.length).replaceAll(`\\`,`/`)).update(`\0`).update(l(n)).update(`\0`);return q=r.digest(`hex`),q}const Y=e=>l(new URL(e,`file:///nucleo/src/db/migracoes.ts`),`utf8`);function ae(e){let t=e.prepare(`PRAGMA table_info(documento)`).all().map(e=>e.name);t.includes(`origem`)||e.exec(`ALTER TABLE documento ADD COLUMN origem TEXT NOT NULL DEFAULT 'xml' CHECK (origem IN ('xml', 'planilha-taxcel'))`),t.includes(`dados_origem`)||e.exec(`ALTER TABLE documento ADD COLUMN dados_origem TEXT`)}const X=[{versao:1,nome:`esquema-inicial`,sql:Y(`./schema.sql`),depois:ae},{versao:2,nome:`dados-do-aplicativo`,sql:Y(`./migracoes/002-dados-do-aplicativo.sql`)},{versao:3,nome:`servicos-e-fretes`,sql:Y(`./migracoes/003-servicos-e-fretes.sql`)},{versao:4,nome:`conferencia-de-servicos`,sql:Y(`./migracoes/004-conferencia-de-servicos.sql`)},{versao:5,nome:`servicos-no-credito-e-apuracao`,sql:Y(`./migracoes/005-servicos-no-credito-e-apuracao.sql`)},{versao:6,nome:`pdf-das-notas`,sql:Y(`./migracoes/006-pdf-das-notas.sql`)},{versao:7,nome:`pdf-varias-notas`,sql:Y(`./migracoes/007-pdf-varias-notas.sql`)},{versao:8,nome:`prenota`,sql:Y(`./migracoes/008-prenota.sql`)},{versao:9,nome:`andamento-das-divergencias`,sql:Y(`./migracoes/009-andamento-das-divergencias.sql`)},{versao:10,nome:`apuracao-declarada`,sql:Y(`./migracoes/010-apuracao-declarada.sql`)},{versao:11,nome:`pdf-sem-extrato`,sql:Y(`./migracoes/011-pdf-sem-extrato.sql`)},{versao:12,nome:`padrao-cfop`,sql:Y(`./migracoes/012-padrao-cfop.sql`)},{versao:13,nome:`sped`,sql:Y(`./migracoes/013-sped.sql`)},{versao:14,nome:`avaliacao-assistente`,sql:Y(`./migracoes/014-avaliacao-assistente.sql`)},{versao:15,nome:`biblioteca-validacao`,sql:Y(`./migracoes/015-biblioteca-validacao.sql`)}],oe=X.at(-1).versao;var se=class extends Error{versaoDoBanco;versaoSuportada;constructor(e,t){super(`Este banco de dados foi criado por uma versão mais nova do programa (esquema ${e}; esta versão entende até o ${t}). Atualize o programa para abri-lo. O banco não foi alterado.`),this.name=`ErroBancoMaisNovo`,this.versaoDoBanco=e,this.versaoSuportada=t}};const Z=e=>e.prepare(`PRAGMA user_version`).get().user_version,ce=e=>e.prepare(`SELECT count(*) n FROM sqlite_master WHERE type = 'table' AND name NOT LIKE 'sqlite_%'`).get().n>0;function le(e,t=X){let n=t.at(-1).versao,r=Z(e);if(r>n)throw new se(r,n);return{atual:r,alvo:n,pendentes:t.filter(e=>e.versao>r)}}function ue(e,t,n={}){if(t.length!==0){e.exec(`CREATE TABLE IF NOT EXISTS migracao (versao INTEGER PRIMARY KEY, nome TEXT NOT NULL, aplicada_em TEXT NOT NULL, versao_app TEXT NOT NULL, sha256 TEXT NOT NULL)`);for(let r of t){e.exec(`BEGIN`);try{e.exec(r.sql),r.depois?.(e),e.prepare(`INSERT INTO migracao (versao, nome, aplicada_em, versao_app, sha256) VALUES (?,?,?,?,?)`).run(r.versao,r.nome,(/* @__PURE__ */ new Date()).toISOString(),K,G(`sha256`).update(r.sql).digest(`hex`)),e.exec(`PRAGMA user_version = ${r.versao}`),e.exec(`COMMIT`)}catch(t){try{e.exec(`ROLLBACK`)}catch{}throw Error(`Falha ao atualizar o banco para o esquema ${r.versao} (${r.nome}): ${t.message}. O banco foi mantido na versão anterior${n.backup?`; cópia de segurança em ${n.backup}`:``}.`)}}}}var de=/* @__PURE__ */ e({abrirBanco:()=>Q,transacao:()=>$});function Q(e,t={}){let r=e!==`:memory:`;r&&E(e);let i=new n(e);try{let n=le(i),a=r&&n.pendentes.length>0&&ce(i)?I(i,t.pastaBackup??w(E(e),`backups`),`antes-do-esquema-${n.alvo}`):null;i.exec(`PRAGMA foreign_keys = ON`),r&&i.exec(`PRAGMA journal_mode = WAL`),ue(i,n.pendentes,{backup:a})}catch(e){throw i.close(),e}return i}function $(e,t){e.exec(`BEGIN`);try{let n=t();return e.exec(`COMMIT`),n}catch(t){throw e.exec(`ROLLBACK`),t}}export{_ as A,ee as C,g as D,h as E,x as M,m as N,l as O,D as S,u as T,k as _,Z as a,E as b,G as c,I as d,re as f,M as g,N as h,oe as i,f as j,d as k,P as l,j as m,de as n,K as o,ne as p,$ as r,J as s,Q as t,L as u,A as v,v as w,w as x,T as y};
+`})],s=/* @__PURE__ */ new Map;for(let e of o)for(let[t,n]of Object.entries(e))s.set(`/nucleo/`+t.split(`/packages/nucleo/`)[1],n);function c(e){let t=e instanceof URL?decodeURIComponent(e.pathname):String(e);t=t.replace(/\\/g,`/`);let n=t.indexOf(`/nucleo/`);return n>=0?t.slice(n):t}const l=/* @__PURE__ */ new Map,u=e=>typeof e==`string`?new TextEncoder().encode(e):e instanceof Uint8Array?e:new Uint8Array(e);let d=0;function f(e,t){let n=l.get(c(e));if(n)return typeof t==`string`||t&&typeof t==`object`&&`encoding`in t?new TextDecoder().decode(n):n;let r=s.get(c(e));if(r===void 0)throw Error(`arquivo não disponível no navegador: ${String(e)}`);return r}function p(e){if(n(String(e instanceof URL?e.pathname:e)))return!0;let t=c(e);return l.has(t)?!0:s.has(t)||[...s.keys()].some(e=>e.startsWith(t.replace(/\/$/,``)+`/`))}function m(e){let t=c(e).replace(/\/$/,``)+`/`;return[...new Set([...s.keys()].filter(e=>e.startsWith(t)).map(e=>e.slice(t.length).split(`/`)[0]))]}function h(e){let t=c(e),n=s.has(t);if(!n&&!p(t))throw Error(`não existe: ${t}`);return{isFile:()=>n,isDirectory:()=>!n,size:n?s.get(t).length:0,mtimeMs:0,mtime:/* @__PURE__ */ new Date(0)}}const g=e=>()=>{throw Error(`${e}: não disponível no navegador`)};function _(e,t){l.set(c(e),u(t))}const v=()=>void 0;function y(e){return`${e}${++d}`}function b(e){let t=c(e);for(let e of[...l.keys()])(e===t||e.startsWith(t+`/`))&&l.delete(e)}const x=g(`copiar arquivo`),S=g(`renomear arquivo`),C={readFile:async(e,t)=>f(e,t),writeFile:async(e,t)=>_(e,t)};C.readFile;const w=C.writeFile,T=e=>e.replace(/\\/g,`/`);function E(e){let t=T(e).startsWith(`/`),n=[];for(let t of T(e).split(`/`))t&&t!==`.`&&(t===`..`?n.pop():n.push(t));return(t?`/`:``)+n.join(`/`)}const D=(...e)=>E(e.filter(Boolean).join(`/`)),ee=(...e)=>E(`/`+e.filter(Boolean).join(`/`)),te=(e,t)=>{let n=T(e).split(`/`).filter(Boolean).pop()??``;return t&&n.endsWith(t)?n.slice(0,-t.length):n},O=e=>{let t=T(e).split(`/`);return t.pop(),t.join(`/`)||`/`},k=(e,t)=>{let n=E(e).split(`/`),r=E(t).split(`/`);for(;n.length&&r.length&&n[0]===r[0];)n.shift(),r.shift();return[...n.map(()=>`..`),...r].join(`/`)};var A=/* @__PURE__ */ t((e=>{var t=typeof Uint8Array<`u`&&typeof Uint16Array<`u`&&typeof Int32Array<`u`;function n(e,t){return Object.prototype.hasOwnProperty.call(e,t)}e.assign=function(e){for(var t=Array.prototype.slice.call(arguments,1);t.length;){var r=t.shift();if(r){if(typeof r!=`object`)throw TypeError(r+`must be non-object`);for(var i in r)n(r,i)&&(e[i]=r[i])}}return e},e.shrinkBuf=function(e,t){return e.length===t?e:e.subarray?e.subarray(0,t):(e.length=t,e)};var r={arraySet:function(e,t,n,r,i){if(t.subarray&&e.subarray)e.set(t.subarray(n,n+r),i);else for(var a=0;a<r;a++)e[i+a]=t[n+a]},flattenChunks:function(e){var t,n,r=0,i,a,o;for(t=0,n=e.length;t<n;t++)r+=e[t].length;for(o=new Uint8Array(r),i=0,t=0,n=e.length;t<n;t++)a=e[t],o.set(a,i),i+=a.length;return o}},i={arraySet:function(e,t,n,r,i){for(var a=0;a<r;a++)e[i+a]=t[n+a]},flattenChunks:function(e){return[].concat.apply([],e)}};e.setTyped=function(t){t?(e.Buf8=Uint8Array,e.Buf16=Uint16Array,e.Buf32=Int32Array,e.assign(e,r)):(e.Buf8=Array,e.Buf16=Array,e.Buf32=Array,e.assign(e,i))},e.setTyped(t)})),ne=/* @__PURE__ */ t((e=>{var t=A(),n=4,r=0,i=1,a=2;function o(e){for(var t=e.length;--t>=0;)e[t]=0}var s=0,c=1,l=2,u=3,d=258,f=29,p=256,m=p+1+f,h=30,g=19,_=2*m+1,v=15,y=16,b=7,x=256,S=16,C=17,w=18,T=[0,0,0,0,0,0,0,0,1,1,1,1,2,2,2,2,3,3,3,3,4,4,4,4,5,5,5,5,0],E=[0,0,0,0,1,1,2,2,3,3,4,4,5,5,6,6,7,7,8,8,9,9,10,10,11,11,12,12,13,13],D=[0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,2,3,7],ee=[16,17,18,0,8,7,9,6,10,5,11,4,12,3,13,2,14,1,15],te=512,O=Array((m+2)*2);o(O);var k=Array(h*2);o(k);var ne=Array(te);o(ne);var j=Array(d-u+1);o(j);var M=Array(f);o(M);var re=Array(h);o(re);function N(e,t,n,r,i){this.static_tree=e,this.extra_bits=t,this.extra_base=n,this.elems=r,this.max_length=i,this.has_stree=e&&e.length}var P,F,ie;function I(e,t){this.dyn_tree=e,this.max_code=0,this.stat_desc=t}function L(e){return e<256?ne[e]:ne[256+(e>>>7)]}function ae(e,t){e.pending_buf[e.pending++]=t&255,e.pending_buf[e.pending++]=t>>>8&255}function R(e,t,n){e.bi_valid>y-n?(e.bi_buf|=t<<e.bi_valid&65535,ae(e,e.bi_buf),e.bi_buf=t>>y-e.bi_valid,e.bi_valid+=n-y):(e.bi_buf|=t<<e.bi_valid&65535,e.bi_valid+=n)}function z(e,t,n){R(e,n[t*2],n[t*2+1])}function oe(e,t){var n=0;do n|=e&1,e>>>=1,n<<=1;while(--t>0);return n>>>1}function se(e){e.bi_valid===16?(ae(e,e.bi_buf),e.bi_buf=0,e.bi_valid=0):e.bi_valid>=8&&(e.pending_buf[e.pending++]=e.bi_buf&255,e.bi_buf>>=8,e.bi_valid-=8)}function B(e,t){var n=t.dyn_tree,r=t.max_code,i=t.stat_desc.static_tree,a=t.stat_desc.has_stree,o=t.stat_desc.extra_bits,s=t.stat_desc.extra_base,c=t.stat_desc.max_length,l,u,d,f,p,m,h=0;for(f=0;f<=v;f++)e.bl_count[f]=0;for(n[e.heap[e.heap_max]*2+1]=0,l=e.heap_max+1;l<_;l++)u=e.heap[l],f=n[n[u*2+1]*2+1]+1,f>c&&(f=c,h++),n[u*2+1]=f,u>r||(e.bl_count[f]++,p=0,u>=s&&(p=o[u-s]),m=n[u*2],e.opt_len+=m*(f+p),a&&(e.static_len+=m*(i[u*2+1]+p)));if(h!==0){do{for(f=c-1;e.bl_count[f]===0;)f--;e.bl_count[f]--,e.bl_count[f+1]+=2,e.bl_count[c]--,h-=2}while(h>0);for(f=c;f!==0;f--)for(u=e.bl_count[f];u!==0;)d=e.heap[--l],d>r||(n[d*2+1]!==f&&(e.opt_len+=(f-n[d*2+1])*n[d*2],n[d*2+1]=f),u--)}}function ce(e,t,n){for(var r=Array(v+1),i=0,a=1,o;a<=v;a++)r[a]=i=i+n[a-1]<<1;for(o=0;o<=t;o++){var s=e[o*2+1];s!==0&&(e[o*2]=oe(r[s]++,s))}}function le(){var e,t,n,r,i,a=Array(v+1);for(n=0,r=0;r<f-1;r++)for(M[r]=n,e=0;e<1<<T[r];e++)j[n++]=r;for(j[n-1]=r,i=0,r=0;r<16;r++)for(re[r]=i,e=0;e<1<<E[r];e++)ne[i++]=r;for(i>>=7;r<h;r++)for(re[r]=i<<7,e=0;e<1<<E[r]-7;e++)ne[256+i++]=r;for(t=0;t<=v;t++)a[t]=0;for(e=0;e<=143;)O[e*2+1]=8,e++,a[8]++;for(;e<=255;)O[e*2+1]=9,e++,a[9]++;for(;e<=279;)O[e*2+1]=7,e++,a[7]++;for(;e<=287;)O[e*2+1]=8,e++,a[8]++;for(ce(O,m+1,a),e=0;e<h;e++)k[e*2+1]=5,k[e*2]=oe(e,5);P=new N(O,T,p+1,m,v),F=new N(k,E,0,h,v),ie=new N([],D,0,g,b)}function ue(e){for(var t=0;t<m;t++)e.dyn_ltree[t*2]=0;for(t=0;t<h;t++)e.dyn_dtree[t*2]=0;for(t=0;t<g;t++)e.bl_tree[t*2]=0;e.dyn_ltree[x*2]=1,e.opt_len=e.static_len=0,e.last_lit=e.matches=0}function de(e){e.bi_valid>8?ae(e,e.bi_buf):e.bi_valid>0&&(e.pending_buf[e.pending++]=e.bi_buf),e.bi_buf=0,e.bi_valid=0}function fe(e,n,r,i){de(e),i&&(ae(e,r),ae(e,~r)),t.arraySet(e.pending_buf,e.window,n,r,e.pending),e.pending+=r}function V(e,t,n,r){var i=t*2,a=n*2;return e[i]<e[a]||e[i]===e[a]&&r[t]<=r[n]}function pe(e,t,n){for(var r=e.heap[n],i=n<<1;i<=e.heap_len&&(i<e.heap_len&&V(t,e.heap[i+1],e.heap[i],e.depth)&&i++,!V(t,r,e.heap[i],e.depth));)e.heap[n]=e.heap[i],n=i,i<<=1;e.heap[n]=r}function me(e,t,n){var r,i,a=0,o,s;if(e.last_lit!==0)do r=e.pending_buf[e.d_buf+a*2]<<8|e.pending_buf[e.d_buf+a*2+1],i=e.pending_buf[e.l_buf+a],a++,r===0?z(e,i,t):(o=j[i],z(e,o+p+1,t),s=T[o],s!==0&&(i-=M[o],R(e,i,s)),r--,o=L(r),z(e,o,n),s=E[o],s!==0&&(r-=re[o],R(e,r,s)));while(a<e.last_lit);z(e,x,t)}function H(e,t){var n=t.dyn_tree,r=t.stat_desc.static_tree,i=t.stat_desc.has_stree,a=t.stat_desc.elems,o,s,c=-1,l;for(e.heap_len=0,e.heap_max=_,o=0;o<a;o++)n[o*2]===0?n[o*2+1]=0:(e.heap[++e.heap_len]=c=o,e.depth[o]=0);for(;e.heap_len<2;)l=e.heap[++e.heap_len]=c<2?++c:0,n[l*2]=1,e.depth[l]=0,e.opt_len--,i&&(e.static_len-=r[l*2+1]);for(t.max_code=c,o=e.heap_len>>1;o>=1;o--)pe(e,n,o);l=a;do o=e.heap[1],e.heap[1]=e.heap[e.heap_len--],pe(e,n,1),s=e.heap[1],e.heap[--e.heap_max]=o,e.heap[--e.heap_max]=s,n[l*2]=n[o*2]+n[s*2],e.depth[l]=(e.depth[o]>=e.depth[s]?e.depth[o]:e.depth[s])+1,n[o*2+1]=n[s*2+1]=l,e.heap[1]=l++,pe(e,n,1);while(e.heap_len>=2);e.heap[--e.heap_max]=e.heap[1],B(e,t),ce(n,c,e.bl_count)}function U(e,t,n){var r,i=-1,a,o=t[1],s=0,c=7,l=4;for(o===0&&(c=138,l=3),t[(n+1)*2+1]=65535,r=0;r<=n;r++)a=o,o=t[(r+1)*2+1],++s<c&&a===o||(s<l?e.bl_tree[a*2]+=s:a===0?s<=10?e.bl_tree[C*2]++:e.bl_tree[w*2]++:(a!==i&&e.bl_tree[a*2]++,e.bl_tree[S*2]++),s=0,i=a,o===0?(c=138,l=3):a===o?(c=6,l=3):(c=7,l=4))}function W(e,t,n){var r,i=-1,a,o=t[1],s=0,c=7,l=4;for(o===0&&(c=138,l=3),r=0;r<=n;r++)if(a=o,o=t[(r+1)*2+1],!(++s<c&&a===o)){if(s<l)do z(e,a,e.bl_tree);while(--s!==0);else a===0?s<=10?(z(e,C,e.bl_tree),R(e,s-3,3)):(z(e,w,e.bl_tree),R(e,s-11,7)):(a!==i&&(z(e,a,e.bl_tree),s--),z(e,S,e.bl_tree),R(e,s-3,2));s=0,i=a,o===0?(c=138,l=3):a===o?(c=6,l=3):(c=7,l=4)}}function he(e){var t;for(U(e,e.dyn_ltree,e.l_desc.max_code),U(e,e.dyn_dtree,e.d_desc.max_code),H(e,e.bl_desc),t=g-1;t>=3&&e.bl_tree[ee[t]*2+1]===0;t--);return e.opt_len+=3*(t+1)+5+5+4,t}function G(e,t,n,r){var i;for(R(e,t-257,5),R(e,n-1,5),R(e,r-4,4),i=0;i<r;i++)R(e,e.bl_tree[ee[i]*2+1],3);W(e,e.dyn_ltree,t-1),W(e,e.dyn_dtree,n-1)}function K(e){for(var t=4093624447,n=0;n<=31;n++,t>>>=1)if(t&1&&e.dyn_ltree[n*2]!==0)return r;if(e.dyn_ltree[18]!==0||e.dyn_ltree[20]!==0||e.dyn_ltree[26]!==0)return i;for(n=32;n<p;n++)if(e.dyn_ltree[n*2]!==0)return i;return r}var ge=!1;function q(e){ge||=(le(),!0),e.l_desc=new I(e.dyn_ltree,P),e.d_desc=new I(e.dyn_dtree,F),e.bl_desc=new I(e.bl_tree,ie),e.bi_buf=0,e.bi_valid=0,ue(e)}function J(e,t,n,r){R(e,(s<<1)+ +!!r,3),fe(e,t,n,!0)}function _e(e){R(e,c<<1,3),z(e,x,O),se(e)}function ve(e,t,r,i){var o,s,u=0;e.level>0?(e.strm.data_type===a&&(e.strm.data_type=K(e)),H(e,e.l_desc),H(e,e.d_desc),u=he(e),o=e.opt_len+3+7>>>3,s=e.static_len+3+7>>>3,s<=o&&(o=s)):o=s=r+5,r+4<=o&&t!==-1?J(e,t,r,i):e.strategy===n||s===o?(R(e,(c<<1)+ +!!i,3),me(e,O,k)):(R(e,(l<<1)+ +!!i,3),G(e,e.l_desc.max_code+1,e.d_desc.max_code+1,u+1),me(e,e.dyn_ltree,e.dyn_dtree)),ue(e),i&&de(e)}function Y(e,t,n){return e.pending_buf[e.d_buf+e.last_lit*2]=t>>>8&255,e.pending_buf[e.d_buf+e.last_lit*2+1]=t&255,e.pending_buf[e.l_buf+e.last_lit]=n&255,e.last_lit++,t===0?e.dyn_ltree[n*2]++:(e.matches++,t--,e.dyn_ltree[(j[n]+p+1)*2]++,e.dyn_dtree[L(t)*2]++),e.last_lit===e.lit_bufsize-1}e._tr_init=q,e._tr_stored_block=J,e._tr_flush_block=ve,e._tr_tally=Y,e._tr_align=_e})),j=/* @__PURE__ */ t(((e,t)=>{function n(e,t,n,r){for(var i=e&65535,a=e>>>16&65535,o=0;n!==0;){o=n>2e3?2e3:n,n-=o;do i=i+t[r++]|0,a=a+i|0;while(--o);i%=65521,a%=65521}return i|a<<16}t.exports=n})),M=/* @__PURE__ */ t(((e,t)=>{function n(){for(var e,t=[],n=0;n<256;n++){e=n;for(var r=0;r<8;r++)e=e&1?3988292384^e>>>1:e>>>1;t[n]=e}return t}var r=n();function i(e,t,n,i){var a=r,o=i+n;e^=-1;for(var s=i;s<o;s++)e=e>>>8^a[(e^t[s])&255];return e^-1}t.exports=i})),re=/* @__PURE__ */ t(((e,t)=>{t.exports={2:`need dictionary`,1:`stream end`,0:``,"-1":`file error`,"-2":`stream error`,"-3":`data error`,"-4":`insufficient memory`,"-5":`buffer error`,"-6":`incompatible version`}})),N=/* @__PURE__ */ t((e=>{var t=A(),n=ne(),r=j(),i=M(),a=re(),o=0,s=1,c=3,l=4,u=5,d=0,f=1,p=-2,m=-3,h=-5,g=-1,_=1,v=2,y=3,b=4,x=0,S=2,C=8,w=9,T=15,E=8,D=286,ee=30,te=19,O=2*D+1,k=15,N=3,P=258,F=P+N+1,ie=32,I=42,L=69,ae=73,R=91,z=103,oe=113,se=666,B=1,ce=2,le=3,ue=4,de=3;function fe(e,t){return e.msg=a[t],t}function V(e){return(e<<1)-(e>4?9:0)}function pe(e){for(var t=e.length;--t>=0;)e[t]=0}function me(e){var n=e.state,r=n.pending;r>e.avail_out&&(r=e.avail_out),r!==0&&(t.arraySet(e.output,n.pending_buf,n.pending_out,r,e.next_out),e.next_out+=r,n.pending_out+=r,e.total_out+=r,e.avail_out-=r,n.pending-=r,n.pending===0&&(n.pending_out=0))}function H(e,t){n._tr_flush_block(e,e.block_start>=0?e.block_start:-1,e.strstart-e.block_start,t),e.block_start=e.strstart,me(e.strm)}function U(e,t){e.pending_buf[e.pending++]=t}function W(e,t){e.pending_buf[e.pending++]=t>>>8&255,e.pending_buf[e.pending++]=t&255}function he(e,n,a,o){var s=e.avail_in;return s>o&&(s=o),s===0?0:(e.avail_in-=s,t.arraySet(n,e.input,e.next_in,s,a),e.state.wrap===1?e.adler=r(e.adler,n,s,a):e.state.wrap===2&&(e.adler=i(e.adler,n,s,a)),e.next_in+=s,e.total_in+=s,s)}function G(e,t){var n=e.max_chain_length,r=e.strstart,i,a,o=e.prev_length,s=e.nice_match,c=e.strstart>e.w_size-F?e.strstart-(e.w_size-F):0,l=e.window,u=e.w_mask,d=e.prev,f=e.strstart+P,p=l[r+o-1],m=l[r+o];e.prev_length>=e.good_match&&(n>>=2),s>e.lookahead&&(s=e.lookahead);do if(i=t,l[i+o]===m&&l[i+o-1]===p&&l[i]===l[r]&&l[++i]===l[r+1]){r+=2,i++;do;while(l[++r]===l[++i]&&l[++r]===l[++i]&&l[++r]===l[++i]&&l[++r]===l[++i]&&l[++r]===l[++i]&&l[++r]===l[++i]&&l[++r]===l[++i]&&l[++r]===l[++i]&&r<f);if(a=P-(f-r),r=f-P,a>o){if(e.match_start=t,o=a,a>=s)break;p=l[r+o-1],m=l[r+o]}}while((t=d[t&u])>c&&--n!==0);return o<=e.lookahead?o:e.lookahead}function K(e){var n=e.w_size,r,i,a,o,s;do{if(o=e.window_size-e.lookahead-e.strstart,e.strstart>=n+(n-F)){t.arraySet(e.window,e.window,n,n,0),e.match_start-=n,e.strstart-=n,e.block_start-=n,i=e.hash_size,r=i;do a=e.head[--r],e.head[r]=a>=n?a-n:0;while(--i);i=n,r=i;do a=e.prev[--r],e.prev[r]=a>=n?a-n:0;while(--i);o+=n}if(e.strm.avail_in===0)break;if(i=he(e.strm,e.window,e.strstart+e.lookahead,o),e.lookahead+=i,e.lookahead+e.insert>=N)for(s=e.strstart-e.insert,e.ins_h=e.window[s],e.ins_h=(e.ins_h<<e.hash_shift^e.window[s+1])&e.hash_mask;e.insert&&(e.ins_h=(e.ins_h<<e.hash_shift^e.window[s+N-1])&e.hash_mask,e.prev[s&e.w_mask]=e.head[e.ins_h],e.head[e.ins_h]=s,s++,e.insert--,!(e.lookahead+e.insert<N)););}while(e.lookahead<F&&e.strm.avail_in!==0)}function ge(e,t){var n=65535;for(n>e.pending_buf_size-5&&(n=e.pending_buf_size-5);;){if(e.lookahead<=1){if(K(e),e.lookahead===0&&t===o)return B;if(e.lookahead===0)break}e.strstart+=e.lookahead,e.lookahead=0;var r=e.block_start+n;if((e.strstart===0||e.strstart>=r)&&(e.lookahead=e.strstart-r,e.strstart=r,H(e,!1),e.strm.avail_out===0)||e.strstart-e.block_start>=e.w_size-F&&(H(e,!1),e.strm.avail_out===0))return B}return e.insert=0,t===l?(H(e,!0),e.strm.avail_out===0?le:ue):(e.strstart>e.block_start&&(H(e,!1),e.strm.avail_out),B)}function q(e,t){for(var r,i;;){if(e.lookahead<F){if(K(e),e.lookahead<F&&t===o)return B;if(e.lookahead===0)break}if(r=0,e.lookahead>=N&&(e.ins_h=(e.ins_h<<e.hash_shift^e.window[e.strstart+N-1])&e.hash_mask,r=e.prev[e.strstart&e.w_mask]=e.head[e.ins_h],e.head[e.ins_h]=e.strstart),r!==0&&e.strstart-r<=e.w_size-F&&(e.match_length=G(e,r)),e.match_length>=N){if(i=n._tr_tally(e,e.strstart-e.match_start,e.match_length-N),e.lookahead-=e.match_length,e.match_length<=e.max_lazy_match&&e.lookahead>=N){e.match_length--;do e.strstart++,e.ins_h=(e.ins_h<<e.hash_shift^e.window[e.strstart+N-1])&e.hash_mask,r=e.prev[e.strstart&e.w_mask]=e.head[e.ins_h],e.head[e.ins_h]=e.strstart;while(--e.match_length!==0);e.strstart++}else e.strstart+=e.match_length,e.match_length=0,e.ins_h=e.window[e.strstart],e.ins_h=(e.ins_h<<e.hash_shift^e.window[e.strstart+1])&e.hash_mask}else i=n._tr_tally(e,0,e.window[e.strstart]),e.lookahead--,e.strstart++;if(i&&(H(e,!1),e.strm.avail_out===0))return B}return e.insert=e.strstart<N-1?e.strstart:N-1,t===l?(H(e,!0),e.strm.avail_out===0?le:ue):e.last_lit&&(H(e,!1),e.strm.avail_out===0)?B:ce}function J(e,t){for(var r,i,a;;){if(e.lookahead<F){if(K(e),e.lookahead<F&&t===o)return B;if(e.lookahead===0)break}if(r=0,e.lookahead>=N&&(e.ins_h=(e.ins_h<<e.hash_shift^e.window[e.strstart+N-1])&e.hash_mask,r=e.prev[e.strstart&e.w_mask]=e.head[e.ins_h],e.head[e.ins_h]=e.strstart),e.prev_length=e.match_length,e.prev_match=e.match_start,e.match_length=N-1,r!==0&&e.prev_length<e.max_lazy_match&&e.strstart-r<=e.w_size-F&&(e.match_length=G(e,r),e.match_length<=5&&(e.strategy===_||e.match_length===N&&e.strstart-e.match_start>4096)&&(e.match_length=N-1)),e.prev_length>=N&&e.match_length<=e.prev_length){a=e.strstart+e.lookahead-N,i=n._tr_tally(e,e.strstart-1-e.prev_match,e.prev_length-N),e.lookahead-=e.prev_length-1,e.prev_length-=2;do++e.strstart<=a&&(e.ins_h=(e.ins_h<<e.hash_shift^e.window[e.strstart+N-1])&e.hash_mask,r=e.prev[e.strstart&e.w_mask]=e.head[e.ins_h],e.head[e.ins_h]=e.strstart);while(--e.prev_length!==0);if(e.match_available=0,e.match_length=N-1,e.strstart++,i&&(H(e,!1),e.strm.avail_out===0))return B}else if(e.match_available){if(i=n._tr_tally(e,0,e.window[e.strstart-1]),i&&H(e,!1),e.strstart++,e.lookahead--,e.strm.avail_out===0)return B}else e.match_available=1,e.strstart++,e.lookahead--}return e.match_available&&=(i=n._tr_tally(e,0,e.window[e.strstart-1]),0),e.insert=e.strstart<N-1?e.strstart:N-1,t===l?(H(e,!0),e.strm.avail_out===0?le:ue):e.last_lit&&(H(e,!1),e.strm.avail_out===0)?B:ce}function _e(e,t){for(var r,i,a,s,c=e.window;;){if(e.lookahead<=P){if(K(e),e.lookahead<=P&&t===o)return B;if(e.lookahead===0)break}if(e.match_length=0,e.lookahead>=N&&e.strstart>0&&(a=e.strstart-1,i=c[a],i===c[++a]&&i===c[++a]&&i===c[++a])){s=e.strstart+P;do;while(i===c[++a]&&i===c[++a]&&i===c[++a]&&i===c[++a]&&i===c[++a]&&i===c[++a]&&i===c[++a]&&i===c[++a]&&a<s);e.match_length=P-(s-a),e.match_length>e.lookahead&&(e.match_length=e.lookahead)}if(e.match_length>=N?(r=n._tr_tally(e,1,e.match_length-N),e.lookahead-=e.match_length,e.strstart+=e.match_length,e.match_length=0):(r=n._tr_tally(e,0,e.window[e.strstart]),e.lookahead--,e.strstart++),r&&(H(e,!1),e.strm.avail_out===0))return B}return e.insert=0,t===l?(H(e,!0),e.strm.avail_out===0?le:ue):e.last_lit&&(H(e,!1),e.strm.avail_out===0)?B:ce}function ve(e,t){for(var r;;){if(e.lookahead===0&&(K(e),e.lookahead===0)){if(t===o)return B;break}if(e.match_length=0,r=n._tr_tally(e,0,e.window[e.strstart]),e.lookahead--,e.strstart++,r&&(H(e,!1),e.strm.avail_out===0))return B}return e.insert=0,t===l?(H(e,!0),e.strm.avail_out===0?le:ue):e.last_lit&&(H(e,!1),e.strm.avail_out===0)?B:ce}function Y(e,t,n,r,i){this.good_length=e,this.max_lazy=t,this.nice_length=n,this.max_chain=r,this.func=i}var X=[new Y(0,0,0,0,ge),new Y(4,4,8,4,q),new Y(4,5,16,8,q),new Y(4,6,32,32,q),new Y(4,4,16,16,J),new Y(8,16,32,32,J),new Y(8,16,128,128,J),new Y(8,32,128,256,J),new Y(32,128,258,1024,J),new Y(32,258,258,4096,J)];function ye(e){e.window_size=2*e.w_size,pe(e.head),e.max_lazy_match=X[e.level].max_lazy,e.good_match=X[e.level].good_length,e.nice_match=X[e.level].nice_length,e.max_chain_length=X[e.level].max_chain,e.strstart=0,e.block_start=0,e.lookahead=0,e.insert=0,e.match_length=e.prev_length=N-1,e.match_available=0,e.ins_h=0}function be(){this.strm=null,this.status=0,this.pending_buf=null,this.pending_buf_size=0,this.pending_out=0,this.pending=0,this.wrap=0,this.gzhead=null,this.gzindex=0,this.method=C,this.last_flush=-1,this.w_size=0,this.w_bits=0,this.w_mask=0,this.window=null,this.window_size=0,this.prev=null,this.head=null,this.ins_h=0,this.hash_size=0,this.hash_bits=0,this.hash_mask=0,this.hash_shift=0,this.block_start=0,this.match_length=0,this.prev_match=0,this.match_available=0,this.strstart=0,this.match_start=0,this.lookahead=0,this.prev_length=0,this.max_chain_length=0,this.max_lazy_match=0,this.level=0,this.strategy=0,this.good_match=0,this.nice_match=0,this.dyn_ltree=new t.Buf16(O*2),this.dyn_dtree=new t.Buf16((2*ee+1)*2),this.bl_tree=new t.Buf16((2*te+1)*2),pe(this.dyn_ltree),pe(this.dyn_dtree),pe(this.bl_tree),this.l_desc=null,this.d_desc=null,this.bl_desc=null,this.bl_count=new t.Buf16(k+1),this.heap=new t.Buf16(2*D+1),pe(this.heap),this.heap_len=0,this.heap_max=0,this.depth=new t.Buf16(2*D+1),pe(this.depth),this.l_buf=0,this.lit_bufsize=0,this.last_lit=0,this.d_buf=0,this.opt_len=0,this.static_len=0,this.matches=0,this.insert=0,this.bi_buf=0,this.bi_valid=0}function Z(e){var t;return!e||!e.state?fe(e,p):(e.total_in=e.total_out=0,e.data_type=S,t=e.state,t.pending=0,t.pending_out=0,t.wrap<0&&(t.wrap=-t.wrap),t.status=t.wrap?I:oe,e.adler=t.wrap===2?0:1,t.last_flush=o,n._tr_init(t),d)}function Q(e){var t=Z(e);return t===d&&ye(e.state),t}function xe(e,t){return!e||!e.state||e.state.wrap!==2?p:(e.state.gzhead=t,d)}function Se(e,n,r,i,a,o){if(!e)return p;var s=1;if(n===g&&(n=6),i<0?(s=0,i=-i):i>15&&(s=2,i-=16),a<1||a>w||r!==C||i<8||i>15||n<0||n>9||o<0||o>b)return fe(e,p);i===8&&(i=9);var c=new be;return e.state=c,c.strm=e,c.wrap=s,c.gzhead=null,c.w_bits=i,c.w_size=1<<c.w_bits,c.w_mask=c.w_size-1,c.hash_bits=a+7,c.hash_size=1<<c.hash_bits,c.hash_mask=c.hash_size-1,c.hash_shift=~~((c.hash_bits+N-1)/N),c.window=new t.Buf8(c.w_size*2),c.head=new t.Buf16(c.hash_size),c.prev=new t.Buf16(c.w_size),c.lit_bufsize=1<<a+6,c.pending_buf_size=c.lit_bufsize*4,c.pending_buf=new t.Buf8(c.pending_buf_size),c.d_buf=1*c.lit_bufsize,c.l_buf=3*c.lit_bufsize,c.level=n,c.strategy=o,c.method=r,Q(e)}function Ce(e,t){return Se(e,t,C,T,E,x)}function $(e,t){var r,a,m,g;if(!e||!e.state||t>u||t<0)return e?fe(e,p):p;if(a=e.state,!e.output||!e.input&&e.avail_in!==0||a.status===se&&t!==l)return fe(e,e.avail_out===0?h:p);if(a.strm=e,r=a.last_flush,a.last_flush=t,a.status===I){if(a.wrap===2)e.adler=0,U(a,31),U(a,139),U(a,8),a.gzhead?(U(a,+!!a.gzhead.text+(a.gzhead.hcrc?2:0)+(a.gzhead.extra?4:0)+(a.gzhead.name?8:0)+(a.gzhead.comment?16:0)),U(a,a.gzhead.time&255),U(a,a.gzhead.time>>8&255),U(a,a.gzhead.time>>16&255),U(a,a.gzhead.time>>24&255),U(a,a.level===9?2:a.strategy>=v||a.level<2?4:0),U(a,a.gzhead.os&255),a.gzhead.extra&&a.gzhead.extra.length&&(U(a,a.gzhead.extra.length&255),U(a,a.gzhead.extra.length>>8&255)),a.gzhead.hcrc&&(e.adler=i(e.adler,a.pending_buf,a.pending,0)),a.gzindex=0,a.status=L):(U(a,0),U(a,0),U(a,0),U(a,0),U(a,0),U(a,a.level===9?2:a.strategy>=v||a.level<2?4:0),U(a,de),a.status=oe);else{var _=C+(a.w_bits-8<<4)<<8,b=-1;b=a.strategy>=v||a.level<2?0:a.level<6?1:a.level===6?2:3,_|=b<<6,a.strstart!==0&&(_|=ie),_+=31-_%31,a.status=oe,W(a,_),a.strstart!==0&&(W(a,e.adler>>>16),W(a,e.adler&65535)),e.adler=1}}if(a.status===L){if(a.gzhead.extra){for(m=a.pending;a.gzindex<(a.gzhead.extra.length&65535)&&!(a.pending===a.pending_buf_size&&(a.gzhead.hcrc&&a.pending>m&&(e.adler=i(e.adler,a.pending_buf,a.pending-m,m)),me(e),m=a.pending,a.pending===a.pending_buf_size));)U(a,a.gzhead.extra[a.gzindex]&255),a.gzindex++;a.gzhead.hcrc&&a.pending>m&&(e.adler=i(e.adler,a.pending_buf,a.pending-m,m)),a.gzindex===a.gzhead.extra.length&&(a.gzindex=0,a.status=ae)}else a.status=ae}if(a.status===ae){if(a.gzhead.name){m=a.pending;do{if(a.pending===a.pending_buf_size&&(a.gzhead.hcrc&&a.pending>m&&(e.adler=i(e.adler,a.pending_buf,a.pending-m,m)),me(e),m=a.pending,a.pending===a.pending_buf_size)){g=1;break}g=a.gzindex<a.gzhead.name.length?a.gzhead.name.charCodeAt(a.gzindex++)&255:0,U(a,g)}while(g!==0);a.gzhead.hcrc&&a.pending>m&&(e.adler=i(e.adler,a.pending_buf,a.pending-m,m)),g===0&&(a.gzindex=0,a.status=R)}else a.status=R}if(a.status===R){if(a.gzhead.comment){m=a.pending;do{if(a.pending===a.pending_buf_size&&(a.gzhead.hcrc&&a.pending>m&&(e.adler=i(e.adler,a.pending_buf,a.pending-m,m)),me(e),m=a.pending,a.pending===a.pending_buf_size)){g=1;break}g=a.gzindex<a.gzhead.comment.length?a.gzhead.comment.charCodeAt(a.gzindex++)&255:0,U(a,g)}while(g!==0);a.gzhead.hcrc&&a.pending>m&&(e.adler=i(e.adler,a.pending_buf,a.pending-m,m)),g===0&&(a.status=z)}else a.status=z}if(a.status===z&&(a.gzhead.hcrc?(a.pending+2>a.pending_buf_size&&me(e),a.pending+2<=a.pending_buf_size&&(U(a,e.adler&255),U(a,e.adler>>8&255),e.adler=0,a.status=oe)):a.status=oe),a.pending!==0){if(me(e),e.avail_out===0)return a.last_flush=-1,d}else if(e.avail_in===0&&V(t)<=V(r)&&t!==l)return fe(e,h);if(a.status===se&&e.avail_in!==0)return fe(e,h);if(e.avail_in!==0||a.lookahead!==0||t!==o&&a.status!==se){var x=a.strategy===v?ve(a,t):a.strategy===y?_e(a,t):X[a.level].func(a,t);if((x===le||x===ue)&&(a.status=se),x===B||x===le)return e.avail_out===0&&(a.last_flush=-1),d;if(x===ce&&(t===s?n._tr_align(a):t!==u&&(n._tr_stored_block(a,0,0,!1),t===c&&(pe(a.head),a.lookahead===0&&(a.strstart=0,a.block_start=0,a.insert=0))),me(e),e.avail_out===0))return a.last_flush=-1,d}return t===l?a.wrap<=0?f:(a.wrap===2?(U(a,e.adler&255),U(a,e.adler>>8&255),U(a,e.adler>>16&255),U(a,e.adler>>24&255),U(a,e.total_in&255),U(a,e.total_in>>8&255),U(a,e.total_in>>16&255),U(a,e.total_in>>24&255)):(W(a,e.adler>>>16),W(a,e.adler&65535)),me(e),a.wrap>0&&(a.wrap=-a.wrap),a.pending===0?f:d):d}function we(e){var t;return!e||!e.state?p:(t=e.state.status,t!==I&&t!==L&&t!==ae&&t!==R&&t!==z&&t!==oe&&t!==se?fe(e,p):(e.state=null,t===oe?fe(e,m):d))}function Te(e,n){var i=n.length,a,o,s,c,l,u,f,m;if(!e||!e.state||(a=e.state,c=a.wrap,c===2||c===1&&a.status!==I||a.lookahead))return p;for(c===1&&(e.adler=r(e.adler,n,i,0)),a.wrap=0,i>=a.w_size&&(c===0&&(pe(a.head),a.strstart=0,a.block_start=0,a.insert=0),m=new t.Buf8(a.w_size),t.arraySet(m,n,i-a.w_size,a.w_size,0),n=m,i=a.w_size),l=e.avail_in,u=e.next_in,f=e.input,e.avail_in=i,e.next_in=0,e.input=n,K(a);a.lookahead>=N;){o=a.strstart,s=a.lookahead-(N-1);do a.ins_h=(a.ins_h<<a.hash_shift^a.window[o+N-1])&a.hash_mask,a.prev[o&a.w_mask]=a.head[a.ins_h],a.head[a.ins_h]=o,o++;while(--s);a.strstart=o,a.lookahead=N-1,K(a)}return a.strstart+=a.lookahead,a.block_start=a.strstart,a.insert=a.lookahead,a.lookahead=0,a.match_length=a.prev_length=N-1,a.match_available=0,e.next_in=u,e.input=f,e.avail_in=l,a.wrap=c,d}e.deflateInit=Ce,e.deflateInit2=Se,e.deflateReset=Q,e.deflateResetKeep=Z,e.deflateSetHeader=xe,e.deflate=$,e.deflateEnd=we,e.deflateSetDictionary=Te,e.deflateInfo=`pako deflate (from Nodeca project)`})),P=/* @__PURE__ */ t((e=>{var t=A(),n=!0,r=!0;try{String.fromCharCode.apply(null,[0])}catch{n=!1}try{String.fromCharCode.apply(null,/* @__PURE__ */ new Uint8Array(1))}catch{r=!1}for(var i=new t.Buf8(256),a=0;a<256;a++)i[a]=a>=252?6:a>=248?5:a>=240?4:a>=224?3:a>=192?2:1;i[254]=i[254]=1,e.string2buf=function(e){var n,r,i,a,o,s=e.length,c=0;for(a=0;a<s;a++)r=e.charCodeAt(a),(r&64512)==55296&&a+1<s&&(i=e.charCodeAt(a+1),(i&64512)==56320&&(r=65536+(r-55296<<10)+(i-56320),a++)),c+=r<128?1:r<2048?2:r<65536?3:4;for(n=new t.Buf8(c),o=0,a=0;o<c;a++)r=e.charCodeAt(a),(r&64512)==55296&&a+1<s&&(i=e.charCodeAt(a+1),(i&64512)==56320&&(r=65536+(r-55296<<10)+(i-56320),a++)),r<128?n[o++]=r:r<2048?(n[o++]=192|r>>>6,n[o++]=128|r&63):r<65536?(n[o++]=224|r>>>12,n[o++]=128|r>>>6&63,n[o++]=128|r&63):(n[o++]=240|r>>>18,n[o++]=128|r>>>12&63,n[o++]=128|r>>>6&63,n[o++]=128|r&63);return n};function o(e,i){if(i<65534&&(e.subarray&&r||!e.subarray&&n))return String.fromCharCode.apply(null,t.shrinkBuf(e,i));for(var a=``,o=0;o<i;o++)a+=String.fromCharCode(e[o]);return a}e.buf2binstring=function(e){return o(e,e.length)},e.binstring2buf=function(e){for(var n=new t.Buf8(e.length),r=0,i=n.length;r<i;r++)n[r]=e.charCodeAt(r);return n},e.buf2string=function(e,t){var n,r,a,s,c=t||e.length,l=Array(c*2);for(r=0,n=0;n<c;)if(a=e[n++],a<128)l[r++]=a;else if(s=i[a],s>4)l[r++]=65533,n+=s-1;else{for(a&=s===2?31:s===3?15:7;s>1&&n<c;)a=a<<6|e[n++]&63,s--;s>1?l[r++]=65533:a<65536?l[r++]=a:(a-=65536,l[r++]=55296|a>>10&1023,l[r++]=56320|a&1023)}return o(l,r)},e.utf8border=function(e,t){var n;for(t||=e.length,t>e.length&&(t=e.length),n=t-1;n>=0&&(e[n]&192)==128;)n--;return n<0||n===0?t:n+i[e[n]]>t?n:t}})),F=/* @__PURE__ */ t(((e,t)=>{function n(){this.input=null,this.next_in=0,this.avail_in=0,this.total_in=0,this.output=null,this.next_out=0,this.avail_out=0,this.total_out=0,this.msg=``,this.state=null,this.data_type=2,this.adler=0}t.exports=n})),ie=/* @__PURE__ */ t((e=>{var t=N(),n=A(),r=P(),i=re(),a=F(),o=Object.prototype.toString,s=0,c=4,l=0,u=1,d=2,f=-1,p=0,m=8;function h(e){if(!(this instanceof h))return new h(e);this.options=n.assign({level:f,method:m,chunkSize:16384,windowBits:15,memLevel:8,strategy:p,to:``},e||{});var s=this.options;s.raw&&s.windowBits>0?s.windowBits=-s.windowBits:s.gzip&&s.windowBits>0&&s.windowBits<16&&(s.windowBits+=16),this.err=0,this.msg=``,this.ended=!1,this.chunks=[],this.strm=new a,this.strm.avail_out=0;var c=t.deflateInit2(this.strm,s.level,s.method,s.windowBits,s.memLevel,s.strategy);if(c!==l)throw Error(i[c]);if(s.header&&t.deflateSetHeader(this.strm,s.header),s.dictionary){var u=typeof s.dictionary==`string`?r.string2buf(s.dictionary):o.call(s.dictionary)===`[object ArrayBuffer]`?new Uint8Array(s.dictionary):s.dictionary;if(c=t.deflateSetDictionary(this.strm,u),c!==l)throw Error(i[c]);this._dict_set=!0}}h.prototype.push=function(e,i){var a=this.strm,f=this.options.chunkSize,p,m;if(this.ended)return!1;m=i===~~i?i:i===!0?c:s,a.input=typeof e==`string`?r.string2buf(e):o.call(e)===`[object ArrayBuffer]`?new Uint8Array(e):e,a.next_in=0,a.avail_in=a.input.length;do{if(a.avail_out===0&&(a.output=new n.Buf8(f),a.next_out=0,a.avail_out=f),p=t.deflate(a,m),p!==u&&p!==l)return this.onEnd(p),this.ended=!0,!1;(a.avail_out===0||a.avail_in===0&&(m===c||m===d))&&(this.options.to===`string`?this.onData(r.buf2binstring(n.shrinkBuf(a.output,a.next_out))):this.onData(n.shrinkBuf(a.output,a.next_out)))}while((a.avail_in>0||a.avail_out===0)&&p!==u);return m===c?(p=t.deflateEnd(this.strm),this.onEnd(p),this.ended=!0,p===l):(m===d&&(this.onEnd(l),a.avail_out=0),!0)},h.prototype.onData=function(e){this.chunks.push(e)},h.prototype.onEnd=function(e){e===l&&(this.result=this.options.to===`string`?this.chunks.join(``):n.flattenChunks(this.chunks)),this.chunks=[],this.err=e,this.msg=this.strm.msg};function g(e,t){var n=new h(t);if(n.push(e,!0),n.err)throw n.msg||i[n.err];return n.result}function _(e,t){return t||={},t.raw=!0,g(e,t)}function v(e,t){return t||={},t.gzip=!0,g(e,t)}e.Deflate=h,e.deflate=g,e.deflateRaw=_,e.gzip=v})),I=/* @__PURE__ */ t(((e,t)=>{t.exports=function(e,t){var n=e.state,r=e.next_in,i,a,o,s,c,l,u,d,f,p,m,h,g,_,v,y,b,x,S,C,w,T=e.input,E;i=r+(e.avail_in-5),a=e.next_out,E=e.output,o=a-(t-e.avail_out),s=a+(e.avail_out-257),c=n.dmax,l=n.wsize,u=n.whave,d=n.wnext,f=n.window,p=n.hold,m=n.bits,h=n.lencode,g=n.distcode,_=(1<<n.lenbits)-1,v=(1<<n.distbits)-1;top:do{m<15&&(p+=T[r++]<<m,m+=8,p+=T[r++]<<m,m+=8),y=h[p&_];dolen:for(;;){if(b=y>>>24,p>>>=b,m-=b,b=y>>>16&255,b===0)E[a++]=y&65535;else if(b&16){x=y&65535,b&=15,b&&(m<b&&(p+=T[r++]<<m,m+=8),x+=p&(1<<b)-1,p>>>=b,m-=b),m<15&&(p+=T[r++]<<m,m+=8,p+=T[r++]<<m,m+=8),y=g[p&v];dodist:for(;;){if(b=y>>>24,p>>>=b,m-=b,b=y>>>16&255,b&16){if(S=y&65535,b&=15,m<b&&(p+=T[r++]<<m,m+=8,m<b&&(p+=T[r++]<<m,m+=8)),S+=p&(1<<b)-1,S>c){e.msg=`invalid distance too far back`,n.mode=30;break top}if(p>>>=b,m-=b,b=a-o,S>b){if(b=S-b,b>u&&n.sane){e.msg=`invalid distance too far back`,n.mode=30;break top}if(C=0,w=f,d===0){if(C+=l-b,b<x){x-=b;do E[a++]=f[C++];while(--b);C=a-S,w=E}}else if(d<b){if(C+=l+d-b,b-=d,b<x){x-=b;do E[a++]=f[C++];while(--b);if(C=0,d<x){b=d,x-=b;do E[a++]=f[C++];while(--b);C=a-S,w=E}}}else if(C+=d-b,b<x){x-=b;do E[a++]=f[C++];while(--b);C=a-S,w=E}for(;x>2;)E[a++]=w[C++],E[a++]=w[C++],E[a++]=w[C++],x-=3;x&&(E[a++]=w[C++],x>1&&(E[a++]=w[C++]))}else{C=a-S;do E[a++]=E[C++],E[a++]=E[C++],E[a++]=E[C++],x-=3;while(x>2);x&&(E[a++]=E[C++],x>1&&(E[a++]=E[C++]))}}else if(b&64){e.msg=`invalid distance code`,n.mode=30;break top}else{y=g[(y&65535)+(p&(1<<b)-1)];continue dodist}break}}else if(!(b&64)){y=h[(y&65535)+(p&(1<<b)-1)];continue dolen}else if(b&32){n.mode=12;break top}else{e.msg=`invalid literal/length code`,n.mode=30;break top}break}}while(r<i&&a<s);x=m>>3,r-=x,m-=x<<3,p&=(1<<m)-1,e.next_in=r,e.next_out=a,e.avail_in=r<i?5+(i-r):5-(r-i),e.avail_out=a<s?257+(s-a):257-(a-s),n.hold=p,n.bits=m}})),L=/* @__PURE__ */ t(((e,t)=>{var n=A(),r=15,i=852,a=592,o=0,s=1,c=2,l=[3,4,5,6,7,8,9,10,11,13,15,17,19,23,27,31,35,43,51,59,67,83,99,115,131,163,195,227,258,0,0],u=[16,16,16,16,16,16,16,16,17,17,17,17,18,18,18,18,19,19,19,19,20,20,20,20,21,21,21,21,16,72,78],d=[1,2,3,4,5,7,9,13,17,25,33,49,65,97,129,193,257,385,513,769,1025,1537,2049,3073,4097,6145,8193,12289,16385,24577,0,0],f=[16,16,16,16,17,17,18,18,19,19,20,20,21,21,22,22,23,23,24,24,25,25,26,26,27,27,28,28,29,29,64,64];t.exports=function(e,t,p,m,h,g,_,v){var y=v.bits,b=0,x=0,S=0,C=0,w=0,T=0,E=0,D=0,ee=0,te=0,O,k,A,ne,j,M=null,re=0,N,P=new n.Buf16(r+1),F=new n.Buf16(r+1),ie=null,I=0,L,ae,R;for(b=0;b<=r;b++)P[b]=0;for(x=0;x<m;x++)P[t[p+x]]++;for(w=y,C=r;C>=1&&P[C]===0;C--);if(w>C&&(w=C),C===0)return h[g++]=20971520,h[g++]=20971520,v.bits=1,0;for(S=1;S<C&&P[S]===0;S++);for(w<S&&(w=S),D=1,b=1;b<=r;b++)if(D<<=1,D-=P[b],D<0)return-1;if(D>0&&(e===o||C!==1))return-1;for(F[1]=0,b=1;b<r;b++)F[b+1]=F[b]+P[b];for(x=0;x<m;x++)t[p+x]!==0&&(_[F[t[p+x]]++]=x);if(e===o?(M=ie=_,N=19):e===s?(M=l,re-=257,ie=u,I-=257,N=256):(M=d,ie=f,N=-1),te=0,x=0,b=S,j=g,T=w,E=0,A=-1,ee=1<<w,ne=ee-1,e===s&&ee>i||e===c&&ee>a)return 1;for(;;){L=b-E,_[x]<N?(ae=0,R=_[x]):_[x]>N?(ae=ie[I+_[x]],R=M[re+_[x]]):(ae=96,R=0),O=1<<b-E,k=1<<T,S=k;do k-=O,h[j+(te>>E)+k]=L<<24|ae<<16|R;while(k!==0);for(O=1<<b-1;te&O;)O>>=1;if(O===0?te=0:(te&=O-1,te+=O),x++,--P[b]===0){if(b===C)break;b=t[p+_[x]]}if(b>w&&(te&ne)!==A){for(E===0&&(E=w),j+=S,T=b-E,D=1<<T;T+E<C&&(D-=P[T+E],!(D<=0));)T++,D<<=1;if(ee+=1<<T,e===s&&ee>i||e===c&&ee>a)return 1;A=te&ne,h[A]=w<<24|T<<16|j-g}}return te!==0&&(h[j+te]=b-E<<24|4194304),v.bits=w,0}})),ae=/* @__PURE__ */ t((e=>{var t=A(),n=j(),r=M(),i=I(),a=L(),o=0,s=1,c=2,l=4,u=5,d=6,f=0,p=1,m=2,h=-2,g=-3,_=-4,v=-5,y=8,b=1,x=2,S=3,C=4,w=5,T=6,E=7,D=8,ee=9,te=10,O=11,k=12,ne=13,re=14,N=15,P=16,F=17,ie=18,ae=19,R=20,z=21,oe=22,se=23,B=24,ce=25,le=26,ue=27,de=28,fe=29,V=30,pe=31,me=32,H=852,U=592,W=15;function he(e){return(e>>>24&255)+(e>>>8&65280)+((e&65280)<<8)+((e&255)<<24)}function G(){this.mode=0,this.last=!1,this.wrap=0,this.havedict=!1,this.flags=0,this.dmax=0,this.check=0,this.total=0,this.head=null,this.wbits=0,this.wsize=0,this.whave=0,this.wnext=0,this.window=null,this.hold=0,this.bits=0,this.length=0,this.offset=0,this.extra=0,this.lencode=null,this.distcode=null,this.lenbits=0,this.distbits=0,this.ncode=0,this.nlen=0,this.ndist=0,this.have=0,this.next=null,this.lens=new t.Buf16(320),this.work=new t.Buf16(288),this.lendyn=null,this.distdyn=null,this.sane=0,this.back=0,this.was=0}function K(e){var n;return!e||!e.state?h:(n=e.state,e.total_in=e.total_out=n.total=0,e.msg=``,n.wrap&&(e.adler=n.wrap&1),n.mode=b,n.last=0,n.havedict=0,n.dmax=32768,n.head=null,n.hold=0,n.bits=0,n.lencode=n.lendyn=new t.Buf32(H),n.distcode=n.distdyn=new t.Buf32(U),n.sane=1,n.back=-1,f)}function ge(e){var t;return!e||!e.state?h:(t=e.state,t.wsize=0,t.whave=0,t.wnext=0,K(e))}function q(e,t){var n,r;return!e||!e.state||(r=e.state,t<0?(n=0,t=-t):(n=(t>>4)+1,t<48&&(t&=15)),t&&(t<8||t>15))?h:(r.window!==null&&r.wbits!==t&&(r.window=null),r.wrap=n,r.wbits=t,ge(e))}function J(e,t){var n,r;return e?(r=new G,e.state=r,r.window=null,n=q(e,t),n!==f&&(e.state=null),n):h}function _e(e){return J(e,W)}var ve=!0,Y,X;function ye(e){if(ve){var n;for(Y=new t.Buf32(512),X=new t.Buf32(32),n=0;n<144;)e.lens[n++]=8;for(;n<256;)e.lens[n++]=9;for(;n<280;)e.lens[n++]=7;for(;n<288;)e.lens[n++]=8;for(a(s,e.lens,0,288,Y,0,e.work,{bits:9}),n=0;n<32;)e.lens[n++]=5;a(c,e.lens,0,32,X,0,e.work,{bits:5}),ve=!1}e.lencode=Y,e.lenbits=9,e.distcode=X,e.distbits=5}function be(e,n,r,i){var a,o=e.state;return o.window===null&&(o.wsize=1<<o.wbits,o.wnext=0,o.whave=0,o.window=new t.Buf8(o.wsize)),i>=o.wsize?(t.arraySet(o.window,n,r-o.wsize,o.wsize,0),o.wnext=0,o.whave=o.wsize):(a=o.wsize-o.wnext,a>i&&(a=i),t.arraySet(o.window,n,r-i,a,o.wnext),i-=a,i?(t.arraySet(o.window,n,r-i,i,0),o.wnext=i,o.whave=o.wsize):(o.wnext+=a,o.wnext===o.wsize&&(o.wnext=0),o.whave<o.wsize&&(o.whave+=a))),0}function Z(e,A){var j,M,I,L,H,U,W,G,K,ge,q,J,_e,ve,Y=0,X,Z,Q,xe,Se,Ce,$,we,Te=new t.Buf8(4),Ee,De,Oe=[16,17,18,0,8,7,9,6,10,5,11,4,12,3,13,2,14,1,15];if(!e||!e.state||!e.output||!e.input&&e.avail_in!==0)return h;j=e.state,j.mode===k&&(j.mode=ne),H=e.next_out,I=e.output,W=e.avail_out,L=e.next_in,M=e.input,U=e.avail_in,G=j.hold,K=j.bits,ge=U,q=W,we=f;inf_leave:for(;;)switch(j.mode){case b:if(j.wrap===0){j.mode=ne;break}for(;K<16;){if(U===0)break inf_leave;U--,G+=M[L++]<<K,K+=8}if(j.wrap&2&&G===35615){j.check=0,Te[0]=G&255,Te[1]=G>>>8&255,j.check=r(j.check,Te,2,0),G=0,K=0,j.mode=x;break}if(j.flags=0,j.head&&(j.head.done=!1),!(j.wrap&1)||(((G&255)<<8)+(G>>8))%31){e.msg=`incorrect header check`,j.mode=V;break}if((G&15)!==y){e.msg=`unknown compression method`,j.mode=V;break}if(G>>>=4,K-=4,$=(G&15)+8,j.wbits===0)j.wbits=$;else if($>j.wbits){e.msg=`invalid window size`,j.mode=V;break}j.dmax=1<<$,e.adler=j.check=1,j.mode=G&512?te:k,G=0,K=0;break;case x:for(;K<16;){if(U===0)break inf_leave;U--,G+=M[L++]<<K,K+=8}if(j.flags=G,(j.flags&255)!==y){e.msg=`unknown compression method`,j.mode=V;break}if(j.flags&57344){e.msg=`unknown header flags set`,j.mode=V;break}j.head&&(j.head.text=G>>8&1),j.flags&512&&(Te[0]=G&255,Te[1]=G>>>8&255,j.check=r(j.check,Te,2,0)),G=0,K=0,j.mode=S;case S:for(;K<32;){if(U===0)break inf_leave;U--,G+=M[L++]<<K,K+=8}j.head&&(j.head.time=G),j.flags&512&&(Te[0]=G&255,Te[1]=G>>>8&255,Te[2]=G>>>16&255,Te[3]=G>>>24&255,j.check=r(j.check,Te,4,0)),G=0,K=0,j.mode=C;case C:for(;K<16;){if(U===0)break inf_leave;U--,G+=M[L++]<<K,K+=8}j.head&&(j.head.xflags=G&255,j.head.os=G>>8),j.flags&512&&(Te[0]=G&255,Te[1]=G>>>8&255,j.check=r(j.check,Te,2,0)),G=0,K=0,j.mode=w;case w:if(j.flags&1024){for(;K<16;){if(U===0)break inf_leave;U--,G+=M[L++]<<K,K+=8}j.length=G,j.head&&(j.head.extra_len=G),j.flags&512&&(Te[0]=G&255,Te[1]=G>>>8&255,j.check=r(j.check,Te,2,0)),G=0,K=0}else j.head&&(j.head.extra=null);j.mode=T;case T:if(j.flags&1024&&(J=j.length,J>U&&(J=U),J&&(j.head&&($=j.head.extra_len-j.length,j.head.extra||(j.head.extra=Array(j.head.extra_len)),t.arraySet(j.head.extra,M,L,J,$)),j.flags&512&&(j.check=r(j.check,M,J,L)),U-=J,L+=J,j.length-=J),j.length))break inf_leave;j.length=0,j.mode=E;case E:if(j.flags&2048){if(U===0)break inf_leave;J=0;do $=M[L+J++],j.head&&$&&j.length<65536&&(j.head.name+=String.fromCharCode($));while($&&J<U);if(j.flags&512&&(j.check=r(j.check,M,J,L)),U-=J,L+=J,$)break inf_leave}else j.head&&(j.head.name=null);j.length=0,j.mode=D;case D:if(j.flags&4096){if(U===0)break inf_leave;J=0;do $=M[L+J++],j.head&&$&&j.length<65536&&(j.head.comment+=String.fromCharCode($));while($&&J<U);if(j.flags&512&&(j.check=r(j.check,M,J,L)),U-=J,L+=J,$)break inf_leave}else j.head&&(j.head.comment=null);j.mode=ee;case ee:if(j.flags&512){for(;K<16;){if(U===0)break inf_leave;U--,G+=M[L++]<<K,K+=8}if(G!==(j.check&65535)){e.msg=`header crc mismatch`,j.mode=V;break}G=0,K=0}j.head&&(j.head.hcrc=j.flags>>9&1,j.head.done=!0),e.adler=j.check=0,j.mode=k;break;case te:for(;K<32;){if(U===0)break inf_leave;U--,G+=M[L++]<<K,K+=8}e.adler=j.check=he(G),G=0,K=0,j.mode=O;case O:if(j.havedict===0)return e.next_out=H,e.avail_out=W,e.next_in=L,e.avail_in=U,j.hold=G,j.bits=K,m;e.adler=j.check=1,j.mode=k;case k:if(A===u||A===d)break inf_leave;case ne:if(j.last){G>>>=K&7,K-=K&7,j.mode=ue;break}for(;K<3;){if(U===0)break inf_leave;U--,G+=M[L++]<<K,K+=8}switch(j.last=G&1,G>>>=1,--K,G&3){case 0:j.mode=re;break;case 1:if(ye(j),j.mode=R,A===d){G>>>=2,K-=2;break inf_leave}break;case 2:j.mode=F;break;case 3:e.msg=`invalid block type`,j.mode=V}G>>>=2,K-=2;break;case re:for(G>>>=K&7,K-=K&7;K<32;){if(U===0)break inf_leave;U--,G+=M[L++]<<K,K+=8}if((G&65535)!=(G>>>16^65535)){e.msg=`invalid stored block lengths`,j.mode=V;break}if(j.length=G&65535,G=0,K=0,j.mode=N,A===d)break inf_leave;case N:j.mode=P;case P:if(J=j.length,J){if(J>U&&(J=U),J>W&&(J=W),J===0)break inf_leave;t.arraySet(I,M,L,J,H),U-=J,L+=J,W-=J,H+=J,j.length-=J;break}j.mode=k;break;case F:for(;K<14;){if(U===0)break inf_leave;U--,G+=M[L++]<<K,K+=8}if(j.nlen=(G&31)+257,G>>>=5,K-=5,j.ndist=(G&31)+1,G>>>=5,K-=5,j.ncode=(G&15)+4,G>>>=4,K-=4,j.nlen>286||j.ndist>30){e.msg=`too many length or distance symbols`,j.mode=V;break}j.have=0,j.mode=ie;case ie:for(;j.have<j.ncode;){for(;K<3;){if(U===0)break inf_leave;U--,G+=M[L++]<<K,K+=8}j.lens[Oe[j.have++]]=G&7,G>>>=3,K-=3}for(;j.have<19;)j.lens[Oe[j.have++]]=0;if(j.lencode=j.lendyn,j.lenbits=7,Ee={bits:j.lenbits},we=a(o,j.lens,0,19,j.lencode,0,j.work,Ee),j.lenbits=Ee.bits,we){e.msg=`invalid code lengths set`,j.mode=V;break}j.have=0,j.mode=ae;case ae:for(;j.have<j.nlen+j.ndist;){for(;Y=j.lencode[G&(1<<j.lenbits)-1],X=Y>>>24,Z=Y>>>16&255,Q=Y&65535,!(X<=K);){if(U===0)break inf_leave;U--,G+=M[L++]<<K,K+=8}if(Q<16)G>>>=X,K-=X,j.lens[j.have++]=Q;else{if(Q===16){for(De=X+2;K<De;){if(U===0)break inf_leave;U--,G+=M[L++]<<K,K+=8}if(G>>>=X,K-=X,j.have===0){e.msg=`invalid bit length repeat`,j.mode=V;break}$=j.lens[j.have-1],J=3+(G&3),G>>>=2,K-=2}else if(Q===17){for(De=X+3;K<De;){if(U===0)break inf_leave;U--,G+=M[L++]<<K,K+=8}G>>>=X,K-=X,$=0,J=3+(G&7),G>>>=3,K-=3}else{for(De=X+7;K<De;){if(U===0)break inf_leave;U--,G+=M[L++]<<K,K+=8}G>>>=X,K-=X,$=0,J=11+(G&127),G>>>=7,K-=7}if(j.have+J>j.nlen+j.ndist){e.msg=`invalid bit length repeat`,j.mode=V;break}for(;J--;)j.lens[j.have++]=$}}if(j.mode===V)break;if(j.lens[256]===0){e.msg=`invalid code -- missing end-of-block`,j.mode=V;break}if(j.lenbits=9,Ee={bits:j.lenbits},we=a(s,j.lens,0,j.nlen,j.lencode,0,j.work,Ee),j.lenbits=Ee.bits,we){e.msg=`invalid literal/lengths set`,j.mode=V;break}if(j.distbits=6,j.distcode=j.distdyn,Ee={bits:j.distbits},we=a(c,j.lens,j.nlen,j.ndist,j.distcode,0,j.work,Ee),j.distbits=Ee.bits,we){e.msg=`invalid distances set`,j.mode=V;break}if(j.mode=R,A===d)break inf_leave;case R:j.mode=z;case z:if(U>=6&&W>=258){e.next_out=H,e.avail_out=W,e.next_in=L,e.avail_in=U,j.hold=G,j.bits=K,i(e,q),H=e.next_out,I=e.output,W=e.avail_out,L=e.next_in,M=e.input,U=e.avail_in,G=j.hold,K=j.bits,j.mode===k&&(j.back=-1);break}for(j.back=0;Y=j.lencode[G&(1<<j.lenbits)-1],X=Y>>>24,Z=Y>>>16&255,Q=Y&65535,!(X<=K);){if(U===0)break inf_leave;U--,G+=M[L++]<<K,K+=8}if(Z&&!(Z&240)){for(xe=X,Se=Z,Ce=Q;Y=j.lencode[Ce+((G&(1<<xe+Se)-1)>>xe)],X=Y>>>24,Z=Y>>>16&255,Q=Y&65535,!(xe+X<=K);){if(U===0)break inf_leave;U--,G+=M[L++]<<K,K+=8}G>>>=xe,K-=xe,j.back+=xe}if(G>>>=X,K-=X,j.back+=X,j.length=Q,Z===0){j.mode=le;break}if(Z&32){j.back=-1,j.mode=k;break}if(Z&64){e.msg=`invalid literal/length code`,j.mode=V;break}j.extra=Z&15,j.mode=oe;case oe:if(j.extra){for(De=j.extra;K<De;){if(U===0)break inf_leave;U--,G+=M[L++]<<K,K+=8}j.length+=G&(1<<j.extra)-1,G>>>=j.extra,K-=j.extra,j.back+=j.extra}j.was=j.length,j.mode=se;case se:for(;Y=j.distcode[G&(1<<j.distbits)-1],X=Y>>>24,Z=Y>>>16&255,Q=Y&65535,!(X<=K);){if(U===0)break inf_leave;U--,G+=M[L++]<<K,K+=8}if(!(Z&240)){for(xe=X,Se=Z,Ce=Q;Y=j.distcode[Ce+((G&(1<<xe+Se)-1)>>xe)],X=Y>>>24,Z=Y>>>16&255,Q=Y&65535,!(xe+X<=K);){if(U===0)break inf_leave;U--,G+=M[L++]<<K,K+=8}G>>>=xe,K-=xe,j.back+=xe}if(G>>>=X,K-=X,j.back+=X,Z&64){e.msg=`invalid distance code`,j.mode=V;break}j.offset=Q,j.extra=Z&15,j.mode=B;case B:if(j.extra){for(De=j.extra;K<De;){if(U===0)break inf_leave;U--,G+=M[L++]<<K,K+=8}j.offset+=G&(1<<j.extra)-1,G>>>=j.extra,K-=j.extra,j.back+=j.extra}if(j.offset>j.dmax){e.msg=`invalid distance too far back`,j.mode=V;break}j.mode=ce;case ce:if(W===0)break inf_leave;if(J=q-W,j.offset>J){if(J=j.offset-J,J>j.whave&&j.sane){e.msg=`invalid distance too far back`,j.mode=V;break}J>j.wnext?(J-=j.wnext,_e=j.wsize-J):_e=j.wnext-J,J>j.length&&(J=j.length),ve=j.window}else ve=I,_e=H-j.offset,J=j.length;J>W&&(J=W),W-=J,j.length-=J;do I[H++]=ve[_e++];while(--J);j.length===0&&(j.mode=z);break;case le:if(W===0)break inf_leave;I[H++]=j.length,W--,j.mode=z;break;case ue:if(j.wrap){for(;K<32;){if(U===0)break inf_leave;U--,G|=M[L++]<<K,K+=8}if(q-=W,e.total_out+=q,j.total+=q,q&&(e.adler=j.check=j.flags?r(j.check,I,q,H-q):n(j.check,I,q,H-q)),q=W,(j.flags?G:he(G))!==j.check){e.msg=`incorrect data check`,j.mode=V;break}G=0,K=0}j.mode=de;case de:if(j.wrap&&j.flags){for(;K<32;){if(U===0)break inf_leave;U--,G+=M[L++]<<K,K+=8}if(G!==(j.total|0)){e.msg=`incorrect length check`,j.mode=V;break}G=0,K=0}j.mode=fe;case fe:we=p;break inf_leave;case V:we=g;break inf_leave;case pe:return _;case me:default:return h}return e.next_out=H,e.avail_out=W,e.next_in=L,e.avail_in=U,j.hold=G,j.bits=K,(j.wsize||q!==e.avail_out&&j.mode<V&&(j.mode<ue||A!==l))&&be(e,e.output,e.next_out,q-e.avail_out)?(j.mode=pe,_):(ge-=e.avail_in,q-=e.avail_out,e.total_in+=ge,e.total_out+=q,j.total+=q,j.wrap&&q&&(e.adler=j.check=j.flags?r(j.check,I,q,e.next_out-q):n(j.check,I,q,e.next_out-q)),e.data_type=j.bits+(j.last?64:0)+(j.mode===k?128:0)+(j.mode===R||j.mode===N?256:0),(ge===0&&q===0||A===l)&&we===f&&(we=v),we)}function Q(e){if(!e||!e.state)return h;var t=e.state;return t.window&&=null,e.state=null,f}function xe(e,t){var n;return!e||!e.state||(n=e.state,!(n.wrap&2))?h:(n.head=t,t.done=!1,f)}function Se(e,t){var r=t.length,i,a,o;return!e||!e.state||(i=e.state,i.wrap!==0&&i.mode!==O)?h:i.mode===O&&(a=1,a=n(a,t,r,0),a!==i.check)?g:(o=be(e,t,r,r),o?(i.mode=pe,_):(i.havedict=1,f))}e.inflateReset=ge,e.inflateReset2=q,e.inflateResetKeep=K,e.inflateInit=_e,e.inflateInit2=J,e.inflate=Z,e.inflateEnd=Q,e.inflateGetHeader=xe,e.inflateSetDictionary=Se,e.inflateInfo=`pako inflate (from Nodeca project)`})),R=/* @__PURE__ */ t(((e,t)=>{t.exports={Z_NO_FLUSH:0,Z_PARTIAL_FLUSH:1,Z_SYNC_FLUSH:2,Z_FULL_FLUSH:3,Z_FINISH:4,Z_BLOCK:5,Z_TREES:6,Z_OK:0,Z_STREAM_END:1,Z_NEED_DICT:2,Z_ERRNO:-1,Z_STREAM_ERROR:-2,Z_DATA_ERROR:-3,Z_BUF_ERROR:-5,Z_NO_COMPRESSION:0,Z_BEST_SPEED:1,Z_BEST_COMPRESSION:9,Z_DEFAULT_COMPRESSION:-1,Z_FILTERED:1,Z_HUFFMAN_ONLY:2,Z_RLE:3,Z_FIXED:4,Z_DEFAULT_STRATEGY:0,Z_BINARY:0,Z_TEXT:1,Z_UNKNOWN:2,Z_DEFLATED:8}})),z=/* @__PURE__ */ t(((e,t)=>{function n(){this.text=0,this.time=0,this.xflags=0,this.os=0,this.extra=null,this.extra_len=0,this.name=``,this.comment=``,this.hcrc=0,this.done=!1}t.exports=n})),oe=/* @__PURE__ */ t((e=>{var t=ae(),n=A(),r=P(),i=R(),a=re(),o=F(),s=z(),c=Object.prototype.toString;function l(e){if(!(this instanceof l))return new l(e);this.options=n.assign({chunkSize:16384,windowBits:0,to:``},e||{});var u=this.options;u.raw&&u.windowBits>=0&&u.windowBits<16&&(u.windowBits=-u.windowBits,u.windowBits===0&&(u.windowBits=-15)),u.windowBits>=0&&u.windowBits<16&&!(e&&e.windowBits)&&(u.windowBits+=32),u.windowBits>15&&u.windowBits<48&&(u.windowBits&15||(u.windowBits|=15)),this.err=0,this.msg=``,this.ended=!1,this.chunks=[],this.strm=new o,this.strm.avail_out=0;var d=t.inflateInit2(this.strm,u.windowBits);if(d!==i.Z_OK||(this.header=new s,t.inflateGetHeader(this.strm,this.header),u.dictionary&&(typeof u.dictionary==`string`?u.dictionary=r.string2buf(u.dictionary):c.call(u.dictionary)===`[object ArrayBuffer]`&&(u.dictionary=new Uint8Array(u.dictionary)),u.raw&&(d=t.inflateSetDictionary(this.strm,u.dictionary),d!==i.Z_OK))))throw Error(a[d])}l.prototype.push=function(e,a){var o=this.strm,s=this.options.chunkSize,l=this.options.dictionary,u,d,f,p,m,h=!1;if(this.ended)return!1;d=a===~~a?a:a===!0?i.Z_FINISH:i.Z_NO_FLUSH,o.input=typeof e==`string`?r.binstring2buf(e):c.call(e)===`[object ArrayBuffer]`?new Uint8Array(e):e,o.next_in=0,o.avail_in=o.input.length;do{if(o.avail_out===0&&(o.output=new n.Buf8(s),o.next_out=0,o.avail_out=s),u=t.inflate(o,i.Z_NO_FLUSH),u===i.Z_NEED_DICT&&l&&(u=t.inflateSetDictionary(this.strm,l)),u===i.Z_BUF_ERROR&&h===!0&&(u=i.Z_OK,h=!1),u!==i.Z_STREAM_END&&u!==i.Z_OK)return this.onEnd(u),this.ended=!0,!1;o.next_out&&(o.avail_out===0||u===i.Z_STREAM_END||o.avail_in===0&&(d===i.Z_FINISH||d===i.Z_SYNC_FLUSH))&&(this.options.to===`string`?(f=r.utf8border(o.output,o.next_out),p=o.next_out-f,m=r.buf2string(o.output,f),o.next_out=p,o.avail_out=s-p,p&&n.arraySet(o.output,o.output,f,p,0),this.onData(m)):this.onData(n.shrinkBuf(o.output,o.next_out))),o.avail_in===0&&o.avail_out===0&&(h=!0)}while((o.avail_in>0||o.avail_out===0)&&u!==i.Z_STREAM_END);return u===i.Z_STREAM_END&&(d=i.Z_FINISH),d===i.Z_FINISH?(u=t.inflateEnd(this.strm),this.onEnd(u),this.ended=!0,u===i.Z_OK):(d===i.Z_SYNC_FLUSH&&(this.onEnd(i.Z_OK),o.avail_out=0),!0)},l.prototype.onData=function(e){this.chunks.push(e)},l.prototype.onEnd=function(e){e===i.Z_OK&&(this.result=this.options.to===`string`?this.chunks.join(``):n.flattenChunks(this.chunks)),this.chunks=[],this.err=e,this.msg=this.strm.msg};function u(e,t){var n=new l(t);if(n.push(e,!0),n.err)throw n.msg||a[n.err];return n.result}function d(e,t){return t||={},t.raw=!0,u(e,t)}e.Inflate=l,e.inflate=u,e.inflateRaw=d,e.ungzip=u})),se=/* @__PURE__ */ i((/* @__PURE__ */ t(((e,t)=>{var n=A().assign,r=ie(),i=oe(),a=R(),o={};n(o,r,i,a),t.exports=o})))(),1),B=r();const ce=()=>`/tmp`,le=()=>({username:`navegador`}),ue=e=>decodeURIComponent(new URL(String(e)).pathname),de=e=>B.Buffer.from(se.default.gzip(e)),fe=e=>B.Buffer.from(se.default.ungzip(e));function V(e){let t=e.location();return t&&t!==`:memory:`?t:null}const pe=e=>e.replace(/[^A-Za-z0-9._-]+/g,`-`).replace(/^-+|-+$/g,``).slice(0,60)||`backup`;function me(e,t,n,r={}){let i=(/* @__PURE__ */ new Date()).toISOString().replace(/[-:.]/g,``),a=D(t,`apuracao-${pe(n)}-${i}.db`);for(let e=2;p(a)||p(`${a}.gz`);e++)a=D(t,`apuracao-${pe(n)}-${i}-${e}.db`);return e.exec(`VACUUM INTO '${a.replaceAll(`'`,`''`)}'`),r.compactar?H(a):a}function H(e){if(e.endsWith(`.gz`))return e;let t=`${e}.gz`,n=`${t}.tmp`;try{let r=f(e),i=de(r,{level:6});if(!fe(i).equals(r))throw Error(`o backup compactado não voltou igual ao original`);_(n,i),S(n,t)}catch(e){throw b(n,{force:!0}),e}return b(e,{force:!0}),t}function U(e,t){if(!e.endsWith(`.gz`))return t(e);let n=y(D(ce(),`apuracao-backup-`));try{let r=D(n,`backup.db`);return _(r,fe(f(e))),t(r)}finally{b(n,{recursive:!0,force:!0})}}function W(e){return U(e,e=>{let t=new a(e,{readOnly:!0});try{let e=t.prepare(`PRAGMA integrity_check`).all().map(e=>e.integrity_check),n=t.prepare(`PRAGMA user_version`).get().user_version;return{integro:e.length===1&&e[0]===`ok`,versaoEsquema:n,detalhe:e.join(`; `)}}finally{t.close()}})}function he(e){return p(e)?m(e).filter(e=>/^apuracao-.*\.db(\.gz)?$/.test(e)).map(t=>{let n=h(D(e,t));return{arquivo:D(e,t),tamanho:n.size,criadoEm:n.mtime.toISOString()}}).sort((e,t)=>t.criadoEm.localeCompare(e.criadoEm)):[]}const G=new TextEncoder,K=e=>typeof e==`string`?G.encode(e):e instanceof Uint8Array?e:new Uint8Array(e),ge=(e,t)=>e>>>t|e<<32-t,q=(e,t)=>e<<t|e>>>32-t,J=new Uint32Array([1116352408,1899447441,3049323471,3921009573,961987163,1508970993,2453635748,2870763221,3624381080,310598401,607225278,1426881987,1925078388,2162078206,2614888103,3248222580,3835390401,4022224774,264347078,604807628,770255983,1249150122,1555081692,1996064986,2554220882,2821834349,2952996808,3210313671,3336571891,3584528711,113926993,338241895,666307205,773529912,1294757372,1396182291,1695183700,1986661051,2177026350,2456956037,2730485921,2820302411,3259730800,3345764771,3516065817,3600352804,4094571909,275423344,430227734,506948616,659060556,883997877,958139571,1322822218,1537002063,1747873779,1955562222,2024104815,2227730452,2361852424,2428436474,2756734187,3204031479,3329325298]);function _e(e){let t=e.length,n=Math.ceil((t+9)/64)*64,r=new Uint8Array(n);r.set(e),r[t]=128;let i=new DataView(r.buffer);return i.setUint32(n-8,Math.floor(t/536870912)),i.setUint32(n-4,t*8>>>0),r}function ve(e){let t=_e(e),n=new DataView(t.buffer),r=/* @__PURE__ */ new Uint32Array(64),i=new Uint32Array([1779033703,3144134277,1013904242,2773480762,1359893119,2600822924,528734635,1541459225]);for(let e=0;e<t.length;e+=64){for(let t=0;t<16;t++)r[t]=n.getUint32(e+t*4);for(let e=16;e<64;e++){let t=ge(r[e-15],7)^ge(r[e-15],18)^r[e-15]>>>3,n=ge(r[e-2],17)^ge(r[e-2],19)^r[e-2]>>>10;r[e]=r[e-16]+t+r[e-7]+n>>>0}let[t,a,o,s,c,l,u,d]=i;for(let e=0;e<64;e++){let n=d+(ge(c,6)^ge(c,11)^ge(c,25))+(c&l^~c&u)+J[e]+r[e]>>>0,i=(ge(t,2)^ge(t,13)^ge(t,22))+(t&a^t&o^a&o)>>>0;d=u,u=l,l=c,c=s+n>>>0,s=o,o=a,a=t,t=n+i>>>0}i[0]+=t,i[1]+=a,i[2]+=o,i[3]+=s,i[4]+=c,i[5]+=l,i[6]+=u,i[7]+=d}let a=/* @__PURE__ */ new Uint8Array(32),o=new DataView(a.buffer);return i.forEach((e,t)=>o.setUint32(t*4,e)),a}function Y(e){let t=_e(e),n=new DataView(t.buffer),r=/* @__PURE__ */ new Uint32Array(80),i=new Uint32Array([1732584193,4023233417,2562383102,271733878,3285377520]);for(let e=0;e<t.length;e+=64){for(let t=0;t<16;t++)r[t]=n.getUint32(e+t*4);for(let e=16;e<80;e++)r[e]=q(r[e-3]^r[e-8]^r[e-14]^r[e-16],1);let[t,a,o,s,c]=i;for(let e=0;e<80;e++){let[n,i]=e<20?[a&o|~a&s,1518500249]:e<40?[a^o^s,1859775393]:e<60?[a&o|a&s|o&s,2400959708]:[a^o^s,3395469782],l=q(t,5)+n+c+i+r[e]>>>0;c=s,s=o,o=q(a,30)>>>0,a=t,t=l}i[0]+=t,i[1]+=a,i[2]+=o,i[3]+=s,i[4]+=c}let a=/* @__PURE__ */ new Uint8Array(20),o=new DataView(a.buffer);return i.forEach((e,t)=>o.setUint32(t*4,e)),a}function X(e){let t=[],n={update(e){return t.push(K(e)),n},digest(n){let r=t.reduce((e,t)=>e+t.length,0),i=new Uint8Array(r),a=0;for(let e of t)i.set(e,a),a+=e.length;return[...e===`sha1`?Y(i):e===`sha256`?ve(i):(()=>{throw Error(`hash ${e} não disponível`)})()].map(e=>e.toString(16).padStart(2,`0`)).join(``)}};return n}const ye=JSON.parse(f(new URL(`../package.json`,`file:///nucleo/src/versao.ts`),`utf8`)).version;let be=null;function Z(){if(be)return be;let e=ue(new URL(`./`,`file:///nucleo/src/versao.ts`)),t=[],n=e=>{for(let r of m(e)){let i=D(e,r);h(i).isDirectory()?n(i):/\.(ts|js)$/.test(r)&&!r.endsWith(`.d.ts`)&&t.push(i)}};n(e);let r=X(`sha256`);for(let n of t.sort())r.update(n.slice(e.length).replaceAll(`\\`,`/`)).update(`\0`).update(f(n)).update(`\0`);return be=r.digest(`hex`),be}const Q=e=>f(new URL(e,`file:///nucleo/src/db/migracoes.ts`),`utf8`);function xe(e){let t=e.prepare(`PRAGMA table_info(documento)`).all().map(e=>e.name);t.includes(`origem`)||e.exec(`ALTER TABLE documento ADD COLUMN origem TEXT NOT NULL DEFAULT 'xml' CHECK (origem IN ('xml', 'planilha-taxcel'))`),t.includes(`dados_origem`)||e.exec(`ALTER TABLE documento ADD COLUMN dados_origem TEXT`)}const Se=[{versao:1,nome:`esquema-inicial`,sql:Q(`./schema.sql`),depois:xe},{versao:2,nome:`dados-do-aplicativo`,sql:Q(`./migracoes/002-dados-do-aplicativo.sql`)},{versao:3,nome:`servicos-e-fretes`,sql:Q(`./migracoes/003-servicos-e-fretes.sql`)},{versao:4,nome:`conferencia-de-servicos`,sql:Q(`./migracoes/004-conferencia-de-servicos.sql`)},{versao:5,nome:`servicos-no-credito-e-apuracao`,sql:Q(`./migracoes/005-servicos-no-credito-e-apuracao.sql`)},{versao:6,nome:`pdf-das-notas`,sql:Q(`./migracoes/006-pdf-das-notas.sql`)},{versao:7,nome:`pdf-varias-notas`,sql:Q(`./migracoes/007-pdf-varias-notas.sql`)},{versao:8,nome:`prenota`,sql:Q(`./migracoes/008-prenota.sql`)},{versao:9,nome:`andamento-das-divergencias`,sql:Q(`./migracoes/009-andamento-das-divergencias.sql`)},{versao:10,nome:`apuracao-declarada`,sql:Q(`./migracoes/010-apuracao-declarada.sql`)},{versao:11,nome:`pdf-sem-extrato`,sql:Q(`./migracoes/011-pdf-sem-extrato.sql`)},{versao:12,nome:`padrao-cfop`,sql:Q(`./migracoes/012-padrao-cfop.sql`)},{versao:13,nome:`sped`,sql:Q(`./migracoes/013-sped.sql`)},{versao:14,nome:`avaliacao-assistente`,sql:Q(`./migracoes/014-avaliacao-assistente.sql`)},{versao:15,nome:`biblioteca-validacao`,sql:Q(`./migracoes/015-biblioteca-validacao.sql`)}],Ce=Se.at(-1).versao;var $=class extends Error{versaoDoBanco;versaoSuportada;constructor(e,t){super(`Este banco de dados foi criado por uma versão mais nova do programa (esquema ${e}; esta versão entende até o ${t}). Atualize o programa para abri-lo. O banco não foi alterado.`),this.name=`ErroBancoMaisNovo`,this.versaoDoBanco=e,this.versaoSuportada=t}};const we=e=>e.prepare(`PRAGMA user_version`).get().user_version,Te=e=>e.prepare(`SELECT count(*) n FROM sqlite_master WHERE type = 'table' AND name NOT LIKE 'sqlite_%'`).get().n>0;function Ee(e,t=Se){let n=t.at(-1).versao,r=we(e);if(r>n)throw new $(r,n);return{atual:r,alvo:n,pendentes:t.filter(e=>e.versao>r)}}function De(e,t,n={}){if(t.length!==0){e.exec(`CREATE TABLE IF NOT EXISTS migracao (versao INTEGER PRIMARY KEY, nome TEXT NOT NULL, aplicada_em TEXT NOT NULL, versao_app TEXT NOT NULL, sha256 TEXT NOT NULL)`);for(let r of t){e.exec(`BEGIN`);try{e.exec(r.sql),r.depois?.(e),e.prepare(`INSERT INTO migracao (versao, nome, aplicada_em, versao_app, sha256) VALUES (?,?,?,?,?)`).run(r.versao,r.nome,(/* @__PURE__ */ new Date()).toISOString(),ye,X(`sha256`).update(r.sql).digest(`hex`)),e.exec(`PRAGMA user_version = ${r.versao}`),e.exec(`COMMIT`)}catch(t){try{e.exec(`ROLLBACK`)}catch{}throw Error(`Falha ao atualizar o banco para o esquema ${r.versao} (${r.nome}): ${t.message}. O banco foi mantido na versão anterior${n.backup?`; cópia de segurança em ${n.backup}`:``}.`)}}}}var Oe=/* @__PURE__ */ e({abrirBanco:()=>ke,transacao:()=>Ae});function ke(e,t={}){let n=e!==`:memory:`;n&&O(e);let r=new a(e);try{let i=Ee(r),a=n&&i.pendentes.length>0&&Te(r)?me(r,t.pastaBackup??D(O(e),`backups`),`antes-do-esquema-${i.alvo}`):null;r.exec(`PRAGMA foreign_keys = ON`),n&&r.exec(`PRAGMA journal_mode = WAL`),De(r,i.pendentes,{backup:a})}catch(e){throw r.close(),e}return r}function Ae(e,t){e.exec(`BEGIN`);try{let n=t();return e.exec(`COMMIT`),n}catch(t){throw e.exec(`ROLLBACK`),t}}export{b as A,ee as C,y as D,v as E,w as M,_ as N,f as O,k as S,p as T,ce as _,we as a,O as b,X as c,me as d,he as f,de as g,fe as h,Ce as i,h as j,m as k,V as l,ue as m,Oe as n,ye as o,W as p,Ae as r,Z as s,ke as t,H as u,le as v,x as w,D as x,te as y};
