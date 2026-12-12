@@ -1,4 +1,4 @@
-import{a as e,i as t,n,r,s as i,t as a}from"./nucleo.worker-XUQcMsD4.js";const o=[/* #__PURE__ */ Object.assign({"../../packages/nucleo/src/apuracao/devolucoes.ts":`import { Decimal } from 'decimal.js';\r
+import{a as e,i as t,n,r,s as i}from"./nucleo.worker-Cq1uEX28.js";const a=[/* #__PURE__ */ Object.assign({"../../packages/nucleo/src/apuracao/devolucoes.ts":`import { Decimal } from 'decimal.js';\r
 import type { DatabaseSync } from 'node:sqlite';\r
 import { consultar, type Contexto } from '../auditoria/base.ts';\r
 import type { Documento, Item } from '../dominio/documento.ts';\r
@@ -5022,12 +5022,20 @@ import { registrarOperacao, type OrigemOperacao } from './operacoes.ts';\r
 \r
 export const REGIMES = ['nao_informado', 'simples_nacional', 'lucro_presumido', 'lucro_real', 'outro'] as const;\r
 export type RegimeTributario = (typeof REGIMES)[number];\r
+/** Regime de PIS/Cofins da empresa em 2026: define a hipótese do crédito presumido de CBS sobre o estoque (LC 214, art. 381, I e III). */\r
+export const REGIMES_PIS_COFINS = ['nao_informado', 'cumulativo', 'nao_cumulativo', 'misto'] as const;\r
+export type RegimePisCofins = (typeof REGIMES_PIS_COFINS)[number];\r
+/** Critério de custo do estoque no IRPJ (Decreto 12.955/2026, art. 609): escolhe as notas de compra que comprovam o estoque. */\r
+export const CRITERIOS_CUSTO = ['nao_informado', 'custo_medio', 'peps'] as const;\r
+export type CriterioCusto = (typeof CRITERIOS_CUSTO)[number];\r
 \r
 export interface Empresa {\r
   cnpj: string;\r
   razaoSocial: string;\r
   nomeFantasia: string | null;\r
   regime: RegimeTributario;\r
+  regimePisCofins2026: RegimePisCofins;\r
+  criterioCusto: CriterioCusto;\r
   ativa: boolean;\r
   observacao: string | null;\r
   origemCadastro: 'manual' | 'importacao';\r
@@ -5051,9 +5059,9 @@ export function cnpjValido(cnpj: string): boolean {\r
 \r
 export const soAlfanumericos = (s: string): string => s.replace(/[.\\-/\\s]/g, '').toUpperCase();\r
 \r
-interface Linha { cnpj: string; razao_social: string; nome_fantasia: string | null; regime_tributario: string; ativa: number; observacao: string | null; origem_cadastro: string; criado_em: string; atualizado_em: string }\r
+interface Linha { cnpj: string; razao_social: string; nome_fantasia: string | null; regime_tributario: string; regime_pis_cofins_2026: string | null; criterio_custo: string | null; ativa: number; observacao: string | null; origem_cadastro: string; criado_em: string; atualizado_em: string }\r
 const paraEmpresa = (l: Linha): Empresa => ({\r
-  cnpj: l.cnpj, razaoSocial: l.razao_social, nomeFantasia: l.nome_fantasia, regime: l.regime_tributario as RegimeTributario, ativa: l.ativa === 1,\r
+  cnpj: l.cnpj, razaoSocial: l.razao_social, nomeFantasia: l.nome_fantasia, regime: l.regime_tributario as RegimeTributario, regimePisCofins2026: (l.regime_pis_cofins_2026 ?? 'nao_informado') as RegimePisCofins, criterioCusto: (l.criterio_custo ?? 'nao_informado') as CriterioCusto, ativa: l.ativa === 1,\r
   observacao: l.observacao, origemCadastro: l.origem_cadastro as Empresa['origemCadastro'], criadoEm: l.criado_em, atualizadoEm: l.atualizado_em,\r
 });\r
 \r
@@ -5071,6 +5079,8 @@ export interface DadosEmpresa {\r
   razaoSocial: string;\r
   nomeFantasia?: string | null;\r
   regime?: RegimeTributario;\r
+  regimePisCofins2026?: RegimePisCofins;\r
+  criterioCusto?: CriterioCusto;\r
   observacao?: string | null;\r
   origem?: OrigemOperacao;\r
   por?: string;\r
@@ -5082,34 +5092,50 @@ function validarRegime(r: string | undefined): RegimeTributario {\r
   return regime;\r
 }\r
 \r
+function validarRegimePisCofins(r: string | undefined): RegimePisCofins {\r
+  const v = (r ?? 'nao_informado') as RegimePisCofins;\r
+  if (!REGIMES_PIS_COFINS.includes(v)) throw new Error(\`regime de PIS/Cofins inválido: "\${r}" (use \${REGIMES_PIS_COFINS.join(', ')})\`);\r
+  return v;\r
+}\r
+\r
+function validarCriterio(r: string | undefined): CriterioCusto {\r
+  const v = (r ?? 'nao_informado') as CriterioCusto;\r
+  if (!CRITERIOS_CUSTO.includes(v)) throw new Error(\`critério de custo inválido: "\${r}" (use \${CRITERIOS_CUSTO.join(', ')})\`);\r
+  return v;\r
+}\r
+\r
 export function cadastrarEmpresa(db: DatabaseSync, d: DadosEmpresa): Empresa {\r
   const cnpj = soAlfanumericos(d.cnpj);\r
   if (!cnpjValido(cnpj)) throw new Error(\`CNPJ inválido: "\${d.cnpj}" (confira os dígitos verificadores)\`);\r
   if (!d.razaoSocial.trim()) throw new Error('informe a razão social');\r
   const regime = validarRegime(d.regime);\r
+  const pisCofins = validarRegimePisCofins(d.regimePisCofins2026);\r
+  const criterio = validarCriterio(d.criterioCusto);\r
   const agora = new Date().toISOString();\r
   const existente = obterEmpresa(db, cnpj);\r
   if (existente && existente.origemCadastro === 'manual') throw new Error(\`a empresa \${cnpj} já está cadastrada\`);\r
   if (existente) {\r
     // veio de importação de notas: o cadastro manual completa o que foi criado automaticamente\r
-    db.prepare("UPDATE empresa SET razao_social = ?, nome_fantasia = ?, regime_tributario = ?, observacao = ?, origem_cadastro = 'manual', atualizado_em = ? WHERE cnpj = ?")\r
-      .run(d.razaoSocial.trim(), d.nomeFantasia?.trim() || null, regime, d.observacao?.trim() || null, agora, cnpj);\r
+    db.prepare("UPDATE empresa SET razao_social = ?, nome_fantasia = ?, regime_tributario = ?, regime_pis_cofins_2026 = ?, criterio_custo = ?, observacao = ?, origem_cadastro = 'manual', atualizado_em = ? WHERE cnpj = ?")\r
+      .run(d.razaoSocial.trim(), d.nomeFantasia?.trim() || null, regime, pisCofins, criterio, d.observacao?.trim() || null, agora, cnpj);\r
   } else {\r
-    db.prepare("INSERT INTO empresa (cnpj, razao_social, nome_fantasia, regime_tributario, ativa, observacao, origem_cadastro, criado_em, atualizado_em) VALUES (?,?,?,?,1,?, 'manual', ?, ?)")\r
-      .run(cnpj, d.razaoSocial.trim(), d.nomeFantasia?.trim() || null, regime, d.observacao?.trim() || null, agora, agora);\r
+    db.prepare("INSERT INTO empresa (cnpj, razao_social, nome_fantasia, regime_tributario, regime_pis_cofins_2026, criterio_custo, ativa, observacao, origem_cadastro, criado_em, atualizado_em) VALUES (?,?,?,?,?,?,1,?, 'manual', ?, ?)")\r
+      .run(cnpj, d.razaoSocial.trim(), d.nomeFantasia?.trim() || null, regime, pisCofins, criterio, d.observacao?.trim() || null, agora, agora);\r
   }\r
   registrarOperacao(db, { origem: d.origem ?? 'sistema', usuario: d.por, acao: 'empresa.cadastrar', alvo: cnpj, resultado: 'ok' });\r
   return obterEmpresa(db, cnpj) as Empresa;\r
 }\r
 \r
-export function atualizarEmpresa(db: DatabaseSync, cnpj: string, campos: Partial<Pick<DadosEmpresa, 'razaoSocial' | 'nomeFantasia' | 'regime' | 'observacao'>>, quem: { origem?: OrigemOperacao; por?: string } = {}): Empresa {\r
+export function atualizarEmpresa(db: DatabaseSync, cnpj: string, campos: Partial<Pick<DadosEmpresa, 'razaoSocial' | 'nomeFantasia' | 'regime' | 'regimePisCofins2026' | 'criterioCusto' | 'observacao'>>, quem: { origem?: OrigemOperacao; por?: string } = {}): Empresa {\r
   const atual = obterEmpresa(db, cnpj);\r
   if (!atual) throw new Error(\`empresa \${cnpj} não encontrada\`);\r
   const razao = campos.razaoSocial === undefined ? atual.razaoSocial : campos.razaoSocial.trim();\r
   if (!razao) throw new Error('a razão social não pode ficar vazia');\r
   const regime = campos.regime === undefined ? atual.regime : validarRegime(campos.regime);\r
-  db.prepare('UPDATE empresa SET razao_social = ?, nome_fantasia = ?, regime_tributario = ?, observacao = ?, atualizado_em = ? WHERE cnpj = ?')\r
-    .run(razao, campos.nomeFantasia === undefined ? atual.nomeFantasia : campos.nomeFantasia?.trim() || null, regime, campos.observacao === undefined ? atual.observacao : campos.observacao?.trim() || null, new Date().toISOString(), atual.cnpj);\r
+  const pisCofins = campos.regimePisCofins2026 === undefined ? atual.regimePisCofins2026 : validarRegimePisCofins(campos.regimePisCofins2026);\r
+  const criterio = campos.criterioCusto === undefined ? atual.criterioCusto : validarCriterio(campos.criterioCusto);\r
+  db.prepare('UPDATE empresa SET razao_social = ?, nome_fantasia = ?, regime_tributario = ?, regime_pis_cofins_2026 = ?, criterio_custo = ?, observacao = ?, atualizado_em = ? WHERE cnpj = ?')\r
+    .run(razao, campos.nomeFantasia === undefined ? atual.nomeFantasia : campos.nomeFantasia?.trim() || null, regime, pisCofins, criterio, campos.observacao === undefined ? atual.observacao : campos.observacao?.trim() || null, new Date().toISOString(), atual.cnpj);\r
   registrarOperacao(db, { origem: quem.origem ?? 'sistema', usuario: quem.por, acao: 'empresa.atualizar', alvo: atual.cnpj, resultado: 'ok', detalhe: { campos: Object.keys(campos) } });\r
   return obterEmpresa(db, atual.cnpj) as Empresa;\r
 }\r
@@ -5610,6 +5636,8 @@ import { aplicar, planejar, temDados } from './migracoes.ts';\r
 export interface OpcoesBanco {\r
   /** Onde guardar o backup feito antes de migrar. Padrão: pasta "backups" ao lado do arquivo do banco. */\r
   pastaBackup?: string;\r
+  /** true = quem abre já guardou a cópia anterior por conta própria (versão do navegador, que não tem pasta de backups). */\r
+  semBackupAntesDeMigrar?: boolean;\r
 }\r
 \r
 /**\r
@@ -5622,7 +5650,7 @@ export function abrirBanco(caminho: string, opcoes: OpcoesBanco = {}): DatabaseS
   const db = new DatabaseSync(caminho);\r
   try {\r
     const plano = planejar(db); // recusa banco mais novo antes de qualquer alteração\r
-    const backup = emArquivo && plano.pendentes.length > 0 && temDados(db)\r
+    const backup = emArquivo && !opcoes.semBackupAntesDeMigrar && plano.pendentes.length > 0 && temDados(db)\r
       ? fazerBackup(db, opcoes.pastaBackup ?? join(dirname(caminho), 'backups'), \`antes-do-esquema-\${plano.alvo}\`)\r
       : null;\r
     db.exec('PRAGMA foreign_keys = ON');\r
@@ -5647,319 +5675,339 @@ export function transacao<T>(db: DatabaseSync, fn: () => T): T {\r
     throw e;\r
   }\r
 }\r
-`,"../../packages/nucleo/src/db/migracoes.ts":`import { createHash } from 'node:crypto';
-import { readFileSync } from 'node:fs';
-import type { DatabaseSync } from 'node:sqlite';
-import { VERSAO_APP } from '../versao.ts';
-
-// Migrações versionadas do banco. A versão do esquema fica em PRAGMA user_version; a tabela \`migracao\` guarda o histórico
-// (quando, por qual versão do programa e o SHA-256 do script). Regras:
-//  - cada migração roda numa transação: se falhar, o banco continua exatamente na versão anterior;
-//  - antes de migrar um banco que já tem dados, o programa faz backup (ver abrirBanco);
-//  - banco mais novo que o programa NÃO é aberto (nunca se rebaixa o esquema);
-//  - migrações já publicadas nunca são editadas: mudanças novas entram como a próxima versão.
-
-export interface Migracao {
-  versao: number;
-  nome: string;
-  sql: string;
-  /** Passo em código para o que o SQL não consegue (ex.: adicionar coluna só se faltar). Roda na mesma transação. */
-  depois?: (db: DatabaseSync) => void;
-}
-
-const lerSql = (rel: string): string => readFileSync(new URL(rel, import.meta.url), 'utf8');
-
-/** Bancos criados antes de as colunas existirem: o CREATE TABLE IF NOT EXISTS não as acrescenta. */
-function colunasDaVersao1(db: DatabaseSync): void {
-  const colunas = (db.prepare('PRAGMA table_info(documento)').all() as { name: string }[]).map((c) => c.name);
-  if (!colunas.includes('origem')) db.exec("ALTER TABLE documento ADD COLUMN origem TEXT NOT NULL DEFAULT 'xml' CHECK (origem IN ('xml', 'planilha-taxcel'))");
-  if (!colunas.includes('dados_origem')) db.exec('ALTER TABLE documento ADD COLUMN dados_origem TEXT');
-}
-
-export const MIGRACOES: Migracao[] = [
-  // 1 = o esquema que o projeto tinha antes das migrações. Idempotente: serve tanto a banco novo quanto a banco antigo (user_version 0).
-  { versao: 1, nome: 'esquema-inicial', sql: lerSql('./schema.sql'), depois: colunasDaVersao1 },
-  { versao: 2, nome: 'dados-do-aplicativo', sql: lerSql('./migracoes/002-dados-do-aplicativo.sql') },
-  { versao: 3, nome: 'servicos-e-fretes', sql: lerSql('./migracoes/003-servicos-e-fretes.sql') },
-  { versao: 4, nome: 'conferencia-de-servicos', sql: lerSql('./migracoes/004-conferencia-de-servicos.sql') },
-  { versao: 5, nome: 'servicos-no-credito-e-apuracao', sql: lerSql('./migracoes/005-servicos-no-credito-e-apuracao.sql') },
-  { versao: 6, nome: 'pdf-das-notas', sql: lerSql('./migracoes/006-pdf-das-notas.sql') },
-  { versao: 7, nome: 'pdf-varias-notas', sql: lerSql('./migracoes/007-pdf-varias-notas.sql') },
-  { versao: 8, nome: 'prenota', sql: lerSql('./migracoes/008-prenota.sql') },
-  { versao: 9, nome: 'andamento-das-divergencias', sql: lerSql('./migracoes/009-andamento-das-divergencias.sql') },
-  { versao: 10, nome: 'apuracao-declarada', sql: lerSql('./migracoes/010-apuracao-declarada.sql') },
-  { versao: 11, nome: 'pdf-sem-extrato', sql: lerSql('./migracoes/011-pdf-sem-extrato.sql') },
-  { versao: 12, nome: 'padrao-cfop', sql: lerSql('./migracoes/012-padrao-cfop.sql') },
-  { versao: 13, nome: 'sped', sql: lerSql('./migracoes/013-sped.sql') },
-  { versao: 14, nome: 'avaliacao-assistente', sql: lerSql('./migracoes/014-avaliacao-assistente.sql') },
-  { versao: 15, nome: 'biblioteca-validacao', sql: lerSql('./migracoes/015-biblioteca-validacao.sql') },
-];
-
-export const ULTIMA_VERSAO: number = (MIGRACOES.at(-1) as Migracao).versao;
-
-export class ErroBancoMaisNovo extends Error {
-  readonly versaoDoBanco: number;
-  readonly versaoSuportada: number;
-  constructor(versaoDoBanco: number, versaoSuportada: number) {
-    super(
-      \`Este banco de dados foi criado por uma versão mais nova do programa (esquema \${versaoDoBanco}; esta versão entende até o \${versaoSuportada}). \` +
-        'Atualize o programa para abri-lo. O banco não foi alterado.',
-    );
-    this.name = 'ErroBancoMaisNovo';
-    this.versaoDoBanco = versaoDoBanco;
-    this.versaoSuportada = versaoSuportada;
-  }
-}
-
-export const versaoDoBanco = (db: DatabaseSync): number => (db.prepare('PRAGMA user_version').get() as { user_version: number }).user_version;
-
-/** O banco tem alguma tabela de usuário? (Banco recém-criado não precisa de backup antes de migrar.) */
-export const temDados = (db: DatabaseSync): boolean =>
-  (db.prepare("SELECT count(*) n FROM sqlite_master WHERE type = 'table' AND name NOT LIKE 'sqlite_%'").get() as { n: number }).n > 0;
-
-export interface Plano {
-  atual: number;
-  alvo: number;
-  pendentes: Migracao[];
-}
-
-/** Compara o banco com a lista de migrações. Lança ErroBancoMaisNovo se o banco for mais novo. Não altera nada. */
-export function planejar(db: DatabaseSync, lista: Migracao[] = MIGRACOES): Plano {
-  const alvo = (lista.at(-1) as Migracao).versao;
-  const atual = versaoDoBanco(db);
-  if (atual > alvo) throw new ErroBancoMaisNovo(atual, alvo);
-  return { atual, alvo, pendentes: lista.filter((m) => m.versao > atual) };
-}
-
-/** Aplica as migrações pendentes, cada uma numa transação. */
-export function aplicar(db: DatabaseSync, pendentes: Migracao[], contexto: { backup?: string | null } = {}): void {
-  if (pendentes.length === 0) return;
-  db.exec('CREATE TABLE IF NOT EXISTS migracao (versao INTEGER PRIMARY KEY, nome TEXT NOT NULL, aplicada_em TEXT NOT NULL, versao_app TEXT NOT NULL, sha256 TEXT NOT NULL)');
-  for (const m of pendentes) {
-    db.exec('BEGIN');
-    try {
-      db.exec(m.sql);
-      m.depois?.(db);
-      db.prepare('INSERT INTO migracao (versao, nome, aplicada_em, versao_app, sha256) VALUES (?,?,?,?,?)')
-        .run(m.versao, m.nome, new Date().toISOString(), VERSAO_APP, createHash('sha256').update(m.sql).digest('hex'));
-      db.exec(\`PRAGMA user_version = \${m.versao}\`);
-      db.exec('COMMIT');
-    } catch (e) {
-      try { db.exec('ROLLBACK'); } catch { /* a transação já foi encerrada */ }
-      throw new Error(
-        \`Falha ao atualizar o banco para o esquema \${m.versao} (\${m.nome}): \${(e as Error).message}. \` +
-          \`O banco foi mantido na versão anterior\${contexto.backup ? \`; cópia de segurança em \${contexto.backup}\` : ''}.\`,
-      );
-    }
-  }
-}
-`,"../../packages/nucleo/src/dominio/documento.ts":`// Modelo normalizado de um DF-e (NF-e/NFC-e). Valores monetários e percentuais ficam como string decimal,
-// exatamente como no XML — a conversão para Decimal acontece só nos cálculos.
-
-export interface Participante {
-  doc: string | null; // CNPJ ou CPF
-  nome: string | null;
-  uf: string | null;
-  codMun: string | null;
-  crt: string | null; // só emitente
-  /** Inscrição estadual do emitente. \`null\` = o XML não a traz (contribuinte exclusivo do IBS/CBS, NT 2026.007); \`undefined\` = não se sabe (documento vindo de planilha). */
-  ie?: string | null;
-}
-
-export interface GrupoReducao {
-  pRedAliq: string | null;
-  pAliqEfet: string | null;
-}
-
-export interface GrupoDiferimento {
-  pDif: string | null;
-  vDif: string | null;
-}
-
-/** IBS UF, IBS Município ou CBS dentro de gIBSCBS. */
-export interface GrupoTributo {
-  aliquota: string | null; // pIBSUF | pIBSMun | pCBS
-  reducao: GrupoReducao | null;
-  diferimento: GrupoDiferimento | null;
-  vDevTrib: string | null;
-  valor: string | null; // vIBSUF | vIBSMun | vCBS
-}
-
-export interface IbsCbsItem {
-  cst: string;
-  cClassTrib: string;
-  /** Nomes dos grupos filhos de IBSCBS que existem no XML (ex.: gIBSCBS, gTransfCred). */
-  grupos: string[];
-  /** Grupos filhos de gIBSCBS presentes (ex.: gIBSUF, gIBSMun, gCBS, gTribRegular, gCBSCredPres). */
-  gruposInternos: string[];
-  vBC: string | null;
-  uf: GrupoTributo | null;
-  mun: GrupoTributo | null;
-  cbs: GrupoTributo | null;
-  vIBS: string | null;
-  temTribRegular: boolean;
-  temCompraGov: boolean;
-  /** Redução da base de cálculo (gIBSCBS/gRedBC, NT 2025.002 v1.60, UB16a): bens de capital, LC 214 arts. 406 e 407. */
-  vRedBCIBS?: string | null;
-  vRedBCCBS?: string | null;
-  temRedBC?: boolean;
-  /** gCBS/indTransicao408 (UB56a, v1.60): fornecimento na situação do art. 408 da LC 214. */
-  indTransicao408?: string | null;
-}
-
-export interface Item {
-  nItem: number;
-  /** Quantidade comercial (prod/qCom). Ausente em notas lidas antes da versão 0.3.25 e nas de planilha. */
-  qCom?: string | null;
-  /** Nota referenciada pelo item (det/DFeReferenciado, NT 2025.002 v1.53): chave da operação original e, se informado, o item dela. */
-  refChave?: string | null;
-  refNItem?: number | null;
-  cProd: string | null;
-  xProd: string | null;
-  ncm: string | null;
-  cfop: string | null;
-  cProdANP: string | null;
-  /** prod/indBemMovelUsado (I17c, v1.60): 2 = venda e 3 = revenda de bem de capital (únicos que admitem gRedBC). */
-  indBemMovelUsado?: string | null;
-  vProd: string;
-  vFrete: string;
-  vSeg: string;
-  vDesc: string;
-  vOutro: string;
-  temDI: boolean;
-  /** Número da DI/DUIMP do item, sem pontuação (ex.: 26BR00000000123 ou 2600000012). */
-  nDI: string | null;
-  vAFRMM: string;
-  /** Componentes que entram na recomposição da base (NT 2025.002, regra UB16-10). */
-  vII: string;
-  vPIS: string;
-  vPISST: string;
-  indSomaPISST: boolean;
-  vCOFINS: string;
-  vCOFINSST: string;
-  indSomaCOFINSST: boolean;
-  vICMS: string;
-  vFCP: string;
-  vICMSUFDest: string;
-  vFCPUFDest: string;
-  vICMSMono: string;
-  vISSQN: string;
-  vIS: string;
-  ibscbs: IbsCbsItem | null;
-}
-
-export interface TotaisIbsCbs {
-  vBCIBSCBS: string | null;
-  vIBSUF: string | null;
-  vIBSMun: string | null;
-  vIBS: string | null;
-  vCBS: string | null;
-  vDifUF: string | null;
-  vDifMun: string | null;
-  vDifCBS: string | null;
-  vDevTribUF: string | null;
-  vDevTribMun: string | null;
-  vDevTribCBS: string | null;
-}
-
-export interface Protocolo {
-  cStat: string | null;
-  nProt: string | null;
-  dhRecbto: string | null;
-}
-
-/** Documento que não veio do XML: os campos que a planilha não traz ficam com valor neutro e a auditoria trata a lacuna como "não conferível". */
-export interface OrigemPlanilha {
-  tipo: 'planilha-taxcel';
-  arquivo: string;
-  /** Quem confirmou que as notas da planilha são autorizadas e não canceladas (a planilha não traz protocolo). */
-  confirmadoPor: string;
-  confirmadoEm: string;
-  /** Colunas de totais de IBS/CBS que a planilha não tem (cabeçalho ausente): o total correspondente não é conferível. */
-  colunasAusentes: string[];
-}
-
-export interface Documento {
-  chave: string;
-  modelo: string;
-  serie: string | null;
-  numero: string | null;
-  dhEmi: string;
-  /** AAAA-MM da data de emissão. */
-  competencia: string;
-  tpNF: string | null;
-  finNFe: string | null;
-  /** ide/tpNFCredito e ide/tpNFDebito: tipo da nota de crédito (finNFe 5) e de débito (finNFe 6); exceções das regras de alíquota (v1.60). */
-  tpNFCredito?: string | null;
-  tpNFDebito?: string | null;
-  /** ide/gCompraGov: tipo do ente (1 União, 2 Estado, 3 DF, 4 Município…) e redutor da compra governamental (LC 214, arts. 370 e 472). */
-  tpEnteGov?: string | null;
-  pRedutor?: string | null;
-  /** emit/tpRegimeIBSCBS: regime do Simples que optou pelo IBS/CBS regular. */
-  tpRegimeIBSCBS?: string | null;
-  tpAmb: string | null;
-  natOp: string | null;
-  emit: Participante;
-  dest: Participante;
-  itens: Item[];
-  totais: TotaisIbsCbs | null;
-  protocolo: Protocolo | null;
-  refNFe: string[];
-  /** Ausente nos documentos lidos do XML. */
-  origem?: OrigemPlanilha;
-}
-
-export interface ParticipanteServico {
-  /** CNPJ, CPF ou identificação estrangeira, como veio no XML (sem formatação). */
-  doc: string | null;
-  nome: string | null;
-}
-
-/** IBS/CBS como o emissor informou na NFS-e ou no CT-e. Nada aqui é recalculado: é só a leitura do XML. */
-export interface IbsCbsServico {
-  cst: string | null;
-  cClassTrib: string | null;
-  vBC: string | null;
-  pIBSUF: string | null; pRedAliqUF: string | null; pAliqEfetUF: string | null; vIBSUF: string | null;
-  pIBSMun: string | null; pRedAliqMun: string | null; pAliqEfetMun: string | null; vIBSMun: string | null;
-  vIBS: string | null;
-  pCBS: string | null; pRedAliqCBS: string | null; pAliqEfetCBS: string | null; vCBS: string | null;
-}
-
-/** NFS-e (padrão nacional) ou CT-e: um documento por prestação, sem itens. Fase 1: lido, identificado e consultável; ainda não é auditado nem apurado. */
-export interface DocumentoServico {
-  tipo: 'nfse' | 'cte';
-  /** NFS-e: os 50 dígitos do Id (sem o prefixo "NFS"). CT-e: a chave de 44 dígitos. */
-  chave: string;
-  modelo: string;
-  serie: string | null;
-  numero: string | null;
-  dhEmi: string;
-  /** AAAA-MM. NFS-e: o mês da data de competência (dCompet, a data do fato gerador pelo leiaute; se faltar, a emissão). CT-e: o mês da emissão, como na NF-e. */
-  competencia: string;
-  /** NFS-e: data de competência informada pelo emissor (dCompet). */
-  dCompet: string | null;
-  tpAmb: string | null;
-  cStat: string | null;
-  nProt: string | null;
-  /** NFS-e: o prestador. CT-e: o transportador. */
-  emitente: ParticipanteServico;
-  /** NFS-e: o tomador do serviço. CT-e: o tomador do frete (toma3/toma4). */
-  tomador: ParticipanteServico;
-  /** NFS-e: valor do serviço (vServ). CT-e: valor total da prestação (vTPrest). */
-  valorServico: string | null;
-  ibscbs: IbsCbsServico | null;
-  /** Campos próprios de cada tipo, só para exibir (indicador de operação, NBS, CFOP, UF de início e fim…). */
-  detalhe: Record<string, string | null>;
-}
-
-export type ResultadoLeitura =
-  | { tipo: 'nfe'; documento: Documento; xmlNFe: string }
-  | { tipo: 'nfse'; documento: DocumentoServico }
-  | { tipo: 'cte'; documento: DocumentoServico }
-  /** \`documento\`: de que documento é o evento (NF-e quando omitido). \`cStat\`: retorno do registro do evento, quando o arquivo o traz (CT-e: 135, 136 ou 155 = registrado). */
-  | { tipo: 'evento'; chave: string; tpEvento: string; nProt: string | null; dhEvento: string | null; documento?: 'nfe' | 'nfse' | 'cte'; cStat?: string | null }
-  | { tipo: 'desconhecido'; raiz: string };
+`,"../../packages/nucleo/src/db/migracoes.ts":`import { createHash } from 'node:crypto';\r
+import { readFileSync } from 'node:fs';\r
+import type { DatabaseSync } from 'node:sqlite';\r
+import { VERSAO_APP } from '../versao.ts';\r
+import { lerXml } from '../xml/leitor.ts';\r
+\r
+// Migrações versionadas do banco. A versão do esquema fica em PRAGMA user_version; a tabela \`migracao\` guarda o histórico\r
+// (quando, por qual versão do programa e o SHA-256 do script). Regras:\r
+//  - cada migração roda numa transação: se falhar, o banco continua exatamente na versão anterior;\r
+//  - antes de migrar um banco que já tem dados, o programa faz backup (ver abrirBanco);\r
+//  - banco mais novo que o programa NÃO é aberto (nunca se rebaixa o esquema);\r
+//  - migrações já publicadas nunca são editadas: mudanças novas entram como a próxima versão.\r
+\r
+export interface Migracao {\r
+  versao: number;\r
+  nome: string;\r
+  sql: string;\r
+  /** Passo em código para o que o SQL não consegue (ex.: adicionar coluna só se faltar). Roda na mesma transação. */\r
+  depois?: (db: DatabaseSync) => void;\r
+}\r
+\r
+const lerSql = (rel: string): string => readFileSync(new URL(rel, import.meta.url), 'utf8');\r
+\r
+/** Bancos criados antes de as colunas existirem: o CREATE TABLE IF NOT EXISTS não as acrescenta. */\r
+function colunasDaVersao1(db: DatabaseSync): void {\r
+  const colunas = (db.prepare('PRAGMA table_info(documento)').all() as { name: string }[]).map((c) => c.name);\r
+  if (!colunas.includes('origem')) db.exec("ALTER TABLE documento ADD COLUMN origem TEXT NOT NULL DEFAULT 'xml' CHECK (origem IN ('xml', 'planilha-taxcel'))");\r
+  if (!colunas.includes('dados_origem')) db.exec('ALTER TABLE documento ADD COLUMN dados_origem TEXT');\r
+}\r
+\r
+/** Migração 16: preenche quantidade, unidade, valor unitário e CST de PIS/COFINS dos itens das NF-e já importadas, lendo o XML guardado. */\r
+function itensPisCofinsDoXml(db: DatabaseSync): void {\r
+  const docs = db.prepare("SELECT id, xml_bruto FROM documento WHERE xml_bruto IS NOT NULL AND modelo IN ('55', '65')").all() as { id: number; xml_bruto: string }[];\r
+  const upd = db.prepare('UPDATE item SET q_com = ?, u_com = ?, v_un_com = ?, cst_pis = ?, cst_cofins = ?, v_pis = ?, v_cofins = ? WHERE documento_id = ? AND n_item = ?');\r
+  for (const d of docs) {\r
+    let r: ReturnType<typeof lerXml>;\r
+    try { r = lerXml(d.xml_bruto); } catch { continue; } // XML que não lê mais fica como estava (campos vazios)\r
+    if (r.tipo !== 'nfe') continue;\r
+    for (const it of r.documento.itens) upd.run(it.qCom ?? null, it.uCom ?? null, it.vUnCom ?? null, it.cstPis ?? null, it.cstCofins ?? null, it.vPIS ?? null, it.vCOFINS ?? null, d.id, it.nItem);\r
+  }\r
+}\r
+\r
+export const MIGRACOES: Migracao[] = [\r
+  // 1 = o esquema que o projeto tinha antes das migrações. Idempotente: serve tanto a banco novo quanto a banco antigo (user_version 0).\r
+  { versao: 1, nome: 'esquema-inicial', sql: lerSql('./schema.sql'), depois: colunasDaVersao1 },\r
+  { versao: 2, nome: 'dados-do-aplicativo', sql: lerSql('./migracoes/002-dados-do-aplicativo.sql') },\r
+  { versao: 3, nome: 'servicos-e-fretes', sql: lerSql('./migracoes/003-servicos-e-fretes.sql') },\r
+  { versao: 4, nome: 'conferencia-de-servicos', sql: lerSql('./migracoes/004-conferencia-de-servicos.sql') },\r
+  { versao: 5, nome: 'servicos-no-credito-e-apuracao', sql: lerSql('./migracoes/005-servicos-no-credito-e-apuracao.sql') },\r
+  { versao: 6, nome: 'pdf-das-notas', sql: lerSql('./migracoes/006-pdf-das-notas.sql') },\r
+  { versao: 7, nome: 'pdf-varias-notas', sql: lerSql('./migracoes/007-pdf-varias-notas.sql') },\r
+  { versao: 8, nome: 'prenota', sql: lerSql('./migracoes/008-prenota.sql') },\r
+  { versao: 9, nome: 'andamento-das-divergencias', sql: lerSql('./migracoes/009-andamento-das-divergencias.sql') },\r
+  { versao: 10, nome: 'apuracao-declarada', sql: lerSql('./migracoes/010-apuracao-declarada.sql') },\r
+  { versao: 11, nome: 'pdf-sem-extrato', sql: lerSql('./migracoes/011-pdf-sem-extrato.sql') },\r
+  { versao: 12, nome: 'padrao-cfop', sql: lerSql('./migracoes/012-padrao-cfop.sql') },\r
+  { versao: 13, nome: 'sped', sql: lerSql('./migracoes/013-sped.sql') },\r
+  { versao: 14, nome: 'avaliacao-assistente', sql: lerSql('./migracoes/014-avaliacao-assistente.sql') },\r
+  { versao: 15, nome: 'biblioteca-validacao', sql: lerSql('./migracoes/015-biblioteca-validacao.sql') },\r
+  { versao: 16, nome: 'credito-estoque-base', sql: lerSql('./migracoes/016-itens-pis-cofins.sql'), depois: itensPisCofinsDoXml },\r
+];\r
+\r
+export const ULTIMA_VERSAO: number = (MIGRACOES.at(-1) as Migracao).versao;\r
+\r
+export class ErroBancoMaisNovo extends Error {\r
+  readonly versaoDoBanco: number;\r
+  readonly versaoSuportada: number;\r
+  constructor(versaoDoBanco: number, versaoSuportada: number) {\r
+    super(\r
+      \`Este banco de dados foi criado por uma versão mais nova do programa (esquema \${versaoDoBanco}; esta versão entende até o \${versaoSuportada}). \` +\r
+        'Atualize o programa para abri-lo. O banco não foi alterado.',\r
+    );\r
+    this.name = 'ErroBancoMaisNovo';\r
+    this.versaoDoBanco = versaoDoBanco;\r
+    this.versaoSuportada = versaoSuportada;\r
+  }\r
+}\r
+\r
+export const versaoDoBanco = (db: DatabaseSync): number => (db.prepare('PRAGMA user_version').get() as { user_version: number }).user_version;\r
+\r
+/** O banco tem alguma tabela de usuário? (Banco recém-criado não precisa de backup antes de migrar.) */\r
+export const temDados = (db: DatabaseSync): boolean =>\r
+  (db.prepare("SELECT count(*) n FROM sqlite_master WHERE type = 'table' AND name NOT LIKE 'sqlite_%'").get() as { n: number }).n > 0;\r
+\r
+export interface Plano {\r
+  atual: number;\r
+  alvo: number;\r
+  pendentes: Migracao[];\r
+}\r
+\r
+/** Compara o banco com a lista de migrações. Lança ErroBancoMaisNovo se o banco for mais novo. Não altera nada. */\r
+export function planejar(db: DatabaseSync, lista: Migracao[] = MIGRACOES): Plano {\r
+  const alvo = (lista.at(-1) as Migracao).versao;\r
+  const atual = versaoDoBanco(db);\r
+  if (atual > alvo) throw new ErroBancoMaisNovo(atual, alvo);\r
+  return { atual, alvo, pendentes: lista.filter((m) => m.versao > atual) };\r
+}\r
+\r
+/** Aplica as migrações pendentes, cada uma numa transação. */\r
+export function aplicar(db: DatabaseSync, pendentes: Migracao[], contexto: { backup?: string | null } = {}): void {\r
+  if (pendentes.length === 0) return;\r
+  db.exec('CREATE TABLE IF NOT EXISTS migracao (versao INTEGER PRIMARY KEY, nome TEXT NOT NULL, aplicada_em TEXT NOT NULL, versao_app TEXT NOT NULL, sha256 TEXT NOT NULL)');\r
+  for (const m of pendentes) {\r
+    db.exec('BEGIN');\r
+    try {\r
+      db.exec(m.sql);\r
+      m.depois?.(db);\r
+      db.prepare('INSERT INTO migracao (versao, nome, aplicada_em, versao_app, sha256) VALUES (?,?,?,?,?)')\r
+        .run(m.versao, m.nome, new Date().toISOString(), VERSAO_APP, createHash('sha256').update(m.sql).digest('hex'));\r
+      db.exec(\`PRAGMA user_version = \${m.versao}\`);\r
+      db.exec('COMMIT');\r
+    } catch (e) {\r
+      try { db.exec('ROLLBACK'); } catch { /* a transação já foi encerrada */ }\r
+      throw new Error(\r
+        \`Falha ao atualizar o banco para o esquema \${m.versao} (\${m.nome}): \${(e as Error).message}. \` +\r
+          \`O banco foi mantido na versão anterior\${contexto.backup ? \`; cópia de segurança em \${contexto.backup}\` : ''}.\`,\r
+      );\r
+    }\r
+  }\r
+}\r
+`,"../../packages/nucleo/src/dominio/documento.ts":`// Modelo normalizado de um DF-e (NF-e/NFC-e). Valores monetários e percentuais ficam como string decimal,\r
+// exatamente como no XML — a conversão para Decimal acontece só nos cálculos.\r
+\r
+export interface Participante {\r
+  doc: string | null; // CNPJ ou CPF\r
+  nome: string | null;\r
+  uf: string | null;\r
+  codMun: string | null;\r
+  crt: string | null; // só emitente\r
+  /** Inscrição estadual do emitente. \`null\` = o XML não a traz (contribuinte exclusivo do IBS/CBS, NT 2026.007); \`undefined\` = não se sabe (documento vindo de planilha). */\r
+  ie?: string | null;\r
+}\r
+\r
+export interface GrupoReducao {\r
+  pRedAliq: string | null;\r
+  pAliqEfet: string | null;\r
+}\r
+\r
+export interface GrupoDiferimento {\r
+  pDif: string | null;\r
+  vDif: string | null;\r
+}\r
+\r
+/** IBS UF, IBS Município ou CBS dentro de gIBSCBS. */\r
+export interface GrupoTributo {\r
+  aliquota: string | null; // pIBSUF | pIBSMun | pCBS\r
+  reducao: GrupoReducao | null;\r
+  diferimento: GrupoDiferimento | null;\r
+  vDevTrib: string | null;\r
+  valor: string | null; // vIBSUF | vIBSMun | vCBS\r
+}\r
+\r
+export interface IbsCbsItem {\r
+  cst: string;\r
+  cClassTrib: string;\r
+  /** Nomes dos grupos filhos de IBSCBS que existem no XML (ex.: gIBSCBS, gTransfCred). */\r
+  grupos: string[];\r
+  /** Grupos filhos de gIBSCBS presentes (ex.: gIBSUF, gIBSMun, gCBS, gTribRegular, gCBSCredPres). */\r
+  gruposInternos: string[];\r
+  vBC: string | null;\r
+  uf: GrupoTributo | null;\r
+  mun: GrupoTributo | null;\r
+  cbs: GrupoTributo | null;\r
+  vIBS: string | null;\r
+  temTribRegular: boolean;\r
+  temCompraGov: boolean;\r
+  /** Redução da base de cálculo (gIBSCBS/gRedBC, NT 2025.002 v1.60, UB16a): bens de capital, LC 214 arts. 406 e 407. */\r
+  vRedBCIBS?: string | null;\r
+  vRedBCCBS?: string | null;\r
+  temRedBC?: boolean;\r
+  /** gCBS/indTransicao408 (UB56a, v1.60): fornecimento na situação do art. 408 da LC 214. */\r
+  indTransicao408?: string | null;\r
+}\r
+\r
+export interface Item {\r
+  nItem: number;\r
+  /** Quantidade comercial (prod/qCom). Ausente em notas lidas antes da versão 0.3.25 e nas de planilha. */\r
+  qCom?: string | null;\r
+  /** Unidade e valor unitário comercial (prod/uCom, prod/vUnCom). Usados no crédito presumido sobre o estoque (LC 214, art. 381). */\r
+  uCom?: string | null;\r
+  vUnCom?: string | null;\r
+  /** CST de PIS e de COFINS do item (imposto/PIS/*, imposto/COFINS/*): separam monofásico/ST (04, 05) de alíquota zero, isenção etc. */\r
+  cstPis?: string | null;\r
+  cstCofins?: string | null;\r
+  /** Nota referenciada pelo item (det/DFeReferenciado, NT 2025.002 v1.53): chave da operação original e, se informado, o item dela. */\r
+  refChave?: string | null;\r
+  refNItem?: number | null;\r
+  cProd: string | null;\r
+  xProd: string | null;\r
+  ncm: string | null;\r
+  cfop: string | null;\r
+  cProdANP: string | null;\r
+  /** prod/indBemMovelUsado (I17c, v1.60): 2 = venda e 3 = revenda de bem de capital (únicos que admitem gRedBC). */\r
+  indBemMovelUsado?: string | null;\r
+  vProd: string;\r
+  vFrete: string;\r
+  vSeg: string;\r
+  vDesc: string;\r
+  vOutro: string;\r
+  temDI: boolean;\r
+  /** Número da DI/DUIMP do item, sem pontuação (ex.: 26BR00000000123 ou 2600000012). */\r
+  nDI: string | null;\r
+  vAFRMM: string;\r
+  /** Componentes que entram na recomposição da base (NT 2025.002, regra UB16-10). */\r
+  vII: string;\r
+  vPIS: string;\r
+  vPISST: string;\r
+  indSomaPISST: boolean;\r
+  vCOFINS: string;\r
+  vCOFINSST: string;\r
+  indSomaCOFINSST: boolean;\r
+  vICMS: string;\r
+  vFCP: string;\r
+  vICMSUFDest: string;\r
+  vFCPUFDest: string;\r
+  vICMSMono: string;\r
+  vISSQN: string;\r
+  vIS: string;\r
+  ibscbs: IbsCbsItem | null;\r
+}\r
+\r
+export interface TotaisIbsCbs {\r
+  vBCIBSCBS: string | null;\r
+  vIBSUF: string | null;\r
+  vIBSMun: string | null;\r
+  vIBS: string | null;\r
+  vCBS: string | null;\r
+  vDifUF: string | null;\r
+  vDifMun: string | null;\r
+  vDifCBS: string | null;\r
+  vDevTribUF: string | null;\r
+  vDevTribMun: string | null;\r
+  vDevTribCBS: string | null;\r
+}\r
+\r
+export interface Protocolo {\r
+  cStat: string | null;\r
+  nProt: string | null;\r
+  dhRecbto: string | null;\r
+}\r
+\r
+/** Documento que não veio do XML: os campos que a planilha não traz ficam com valor neutro e a auditoria trata a lacuna como "não conferível". */\r
+export interface OrigemPlanilha {\r
+  tipo: 'planilha-taxcel';\r
+  arquivo: string;\r
+  /** Quem confirmou que as notas da planilha são autorizadas e não canceladas (a planilha não traz protocolo). */\r
+  confirmadoPor: string;\r
+  confirmadoEm: string;\r
+  /** Colunas de totais de IBS/CBS que a planilha não tem (cabeçalho ausente): o total correspondente não é conferível. */\r
+  colunasAusentes: string[];\r
+}\r
+\r
+export interface Documento {\r
+  chave: string;\r
+  modelo: string;\r
+  serie: string | null;\r
+  numero: string | null;\r
+  dhEmi: string;\r
+  /** AAAA-MM da data de emissão. */\r
+  competencia: string;\r
+  tpNF: string | null;\r
+  finNFe: string | null;\r
+  /** ide/tpNFCredito e ide/tpNFDebito: tipo da nota de crédito (finNFe 5) e de débito (finNFe 6); exceções das regras de alíquota (v1.60). */\r
+  tpNFCredito?: string | null;\r
+  tpNFDebito?: string | null;\r
+  /** ide/gCompraGov: tipo do ente (1 União, 2 Estado, 3 DF, 4 Município…) e redutor da compra governamental (LC 214, arts. 370 e 472). */\r
+  tpEnteGov?: string | null;\r
+  pRedutor?: string | null;\r
+  /** emit/tpRegimeIBSCBS: regime do Simples que optou pelo IBS/CBS regular. */\r
+  tpRegimeIBSCBS?: string | null;\r
+  tpAmb: string | null;\r
+  natOp: string | null;\r
+  emit: Participante;\r
+  dest: Participante;\r
+  itens: Item[];\r
+  totais: TotaisIbsCbs | null;\r
+  protocolo: Protocolo | null;\r
+  refNFe: string[];\r
+  /** Ausente nos documentos lidos do XML. */\r
+  origem?: OrigemPlanilha;\r
+}\r
+\r
+export interface ParticipanteServico {\r
+  /** CNPJ, CPF ou identificação estrangeira, como veio no XML (sem formatação). */\r
+  doc: string | null;\r
+  nome: string | null;\r
+}\r
+\r
+/** IBS/CBS como o emissor informou na NFS-e ou no CT-e. Nada aqui é recalculado: é só a leitura do XML. */\r
+export interface IbsCbsServico {\r
+  cst: string | null;\r
+  cClassTrib: string | null;\r
+  vBC: string | null;\r
+  pIBSUF: string | null; pRedAliqUF: string | null; pAliqEfetUF: string | null; vIBSUF: string | null;\r
+  pIBSMun: string | null; pRedAliqMun: string | null; pAliqEfetMun: string | null; vIBSMun: string | null;\r
+  vIBS: string | null;\r
+  pCBS: string | null; pRedAliqCBS: string | null; pAliqEfetCBS: string | null; vCBS: string | null;\r
+}\r
+\r
+/** NFS-e (padrão nacional) ou CT-e: um documento por prestação, sem itens. Fase 1: lido, identificado e consultável; ainda não é auditado nem apurado. */\r
+export interface DocumentoServico {\r
+  tipo: 'nfse' | 'cte';\r
+  /** NFS-e: os 50 dígitos do Id (sem o prefixo "NFS"). CT-e: a chave de 44 dígitos. */\r
+  chave: string;\r
+  modelo: string;\r
+  serie: string | null;\r
+  numero: string | null;\r
+  dhEmi: string;\r
+  /** AAAA-MM. NFS-e: o mês da data de competência (dCompet, a data do fato gerador pelo leiaute; se faltar, a emissão). CT-e: o mês da emissão, como na NF-e. */\r
+  competencia: string;\r
+  /** NFS-e: data de competência informada pelo emissor (dCompet). */\r
+  dCompet: string | null;\r
+  tpAmb: string | null;\r
+  cStat: string | null;\r
+  nProt: string | null;\r
+  /** NFS-e: o prestador. CT-e: o transportador. */\r
+  emitente: ParticipanteServico;\r
+  /** NFS-e: o tomador do serviço. CT-e: o tomador do frete (toma3/toma4). */\r
+  tomador: ParticipanteServico;\r
+  /** NFS-e: valor do serviço (vServ). CT-e: valor total da prestação (vTPrest). */\r
+  valorServico: string | null;\r
+  ibscbs: IbsCbsServico | null;\r
+  /** Campos próprios de cada tipo, só para exibir (indicador de operação, NBS, CFOP, UF de início e fim…). */\r
+  detalhe: Record<string, string | null>;\r
+}\r
+\r
+export type ResultadoLeitura =\r
+  | { tipo: 'nfe'; documento: Documento; xmlNFe: string }\r
+  | { tipo: 'nfse'; documento: DocumentoServico }\r
+  | { tipo: 'cte'; documento: DocumentoServico }\r
+  /** \`documento\`: de que documento é o evento (NF-e quando omitido). \`cStat\`: retorno do registro do evento, quando o arquivo o traz (CT-e: 135, 136 ou 155 = registrado). */\r
+  | { tipo: 'evento'; chave: string; tpEvento: string; nProt: string | null; dhEvento: string | null; documento?: 'nfe' | 'nfse' | 'cte'; cStat?: string | null }\r
+  | { tipo: 'desconhecido'; raiz: string };\r
 `,"../../packages/nucleo/src/enquadramento/consulta.ts":`// Consulta de enquadramento (etapa E2, 05/12/2026): o mesmo motor para os três sentidos, a partir da matriz (E1).
 //   código → tratamento        (NCM, NBS, cClassTrib, CST)
 //   tratamento → códigos       ("quais NBS têm redução?", "quais operações têm alíquota zero?")
@@ -6294,6 +6342,618 @@ export function codigosDoAnexo(db: DatabaseSync, ix: DatabaseSync | null, anexo:
   }
   return { titulo: doc.titulo, situacao: situacaoDe(r.regra.status, Boolean(r.regra.provisoria)), codigos };
 }
+`,"../../packages/nucleo/src/estoque/credito.ts":`// Motor do crédito presumido de CBS sobre o estoque de 31/12/2026 — etapa 5 de docs/DESENHO-CREDITO-ESTOQUE.md.
+// Base legal: LC 214/2025, arts. 381 a 383; Decreto 12.955/2026, arts. 605 a 613 (redação do Decreto 13.194/2026).
+// REGRAS PROVISÓRIAS (rascunho): as decisões abaixo seguem o desenho e as decisões do responsável de 12/12/2026 e
+// precisam de validação antes de o crédito ser usado. Nenhum valor é suposto: o que não se comprova fica em "revisar".
+import type { DatabaseSync } from 'node:sqlite';
+import { Decimal } from 'decimal.js';
+import { obterEmpresa, type CriterioCusto, type RegimePisCofins } from '../dados/empresas.ts';
+import { adicionarAjuste } from '../apuracao/executar.ts';
+import { transacao } from '../db/banco.ts';
+import { dataSped } from '../sped/leitor.ts';
+import { DATA_INVENTARIO, TIPO_ITEM, type Inventario, type ItemInventario } from './inventario.ts';
+
+export const PERCENTUAL_NACIONAL = '0.0925'; // art. 381, § 3º, I
+export const PRAZO_APROPRIACAO = '2027-06'; // art. 381, § 4º, I
+export const PARCELAS = 12; // art. 381, § 4º, II
+const BL = {
+  hipI: 'LC 214/2025, art. 381, I; Decreto 12.955/2026, art. 605, I',
+  hipII: 'LC 214/2025, art. 381, II; Decreto 12.955/2026, art. 605, II',
+  hipIII: 'LC 214/2025, art. 381, III; Decreto 12.955/2026, art. 605, III',
+  excl: 'LC 214/2025, art. 381, § 1º; Decreto 12.955/2026, art. 607, § 1º',
+  terceiros: 'Decreto 12.955/2026, art. 606, § 1º',
+  documento: 'Decreto 12.955/2026, art. 606, § 2º',
+  acabado: 'Decreto 12.955/2026, art. 609, § 2º',
+  valor: 'LC 214/2025, art. 381, § 3º; Decreto 12.955/2026, arts. 607, § 3º, e 609',
+  manual: 'decisão manual registrada (Decreto 12.955/2026, art. 606, § 3º — memória de cálculo)',
+};
+
+/** Classe de uma compra pelo CST de PIS/COFINS. */
+type Classe = 'mono_st' | 'excluido' | 'tributado' | 'duvida';
+
+/** CST do fornecedor (saída, no XML da NF-e): 04 monofásico, 05 ST, 06 alíquota zero, 07 isenta, 08 sem incidência, 09 suspensão. */
+function classeFornecedor(cst: string): Classe {
+  if (cst === '04' || cst === '05') return 'mono_st';
+  if (['06', '07', '08', '09'].includes(cst)) return 'excluido';
+  if (/^\\d\\d$/.test(cst) && Number(cst) <= 3 || cst === '49' || cst === '99') return 'tributado';
+  return 'duvida';
+}
+/** CST da própria empresa na entrada (C170 do SPED), usado só quando não há o XML: 75 ST; 71, 72, 74 isenção/suspensão/sem incidência; 73 pode ser monofásico. */
+function classeEntrada(cst: string): Classe {
+  if (cst === '75') return 'mono_st';
+  if (['71', '72', '74'].includes(cst)) return 'excluido';
+  if (/^(5[0-6]|6[0-6]|70)$/.test(cst)) return 'tributado';
+  return 'duvida';
+}
+
+export interface Compra {
+  chave: string | null;
+  nItem: number | null;
+  data: string; // AAAA-MM-DD
+  qtd: string;
+  cfop: string | null;
+  cst: string | null;
+  /** De onde veio o CST: 'nota' (XML do fornecedor) ou 'sped' (C170 da empresa). */
+  fonteCst: 'nota' | 'sped' | null;
+  classe: Classe;
+  importacao: boolean;
+  /** PIS + COFINS do item no XML (na importação: PIS/COFINS-Importação). */
+  pisCofins: string | null;
+}
+
+/** Compras do item: primeiro pelo C170 de entrada do SPED (código da empresa), depois pelo código do produto na NF-e. */
+export function comprasDoItem(db: DatabaseSync, empresa: string, codItem: string, data = DATA_INVENTARIO): Compra[] {
+  const xmlItem = db.prepare(\`SELECT i.cst_pis, i.cfop, i.v_pis, i.v_cofins FROM item i JOIN documento d ON d.id = i.documento_id
+    WHERE d.chave = ? AND i.n_item = ? AND d.situacao = 'ativo'\`);
+  const vistas = new Set<string>();
+  const out: Compra[] = [];
+  const docs = db.prepare(\`SELECT d.chave, d.dt_doc, d.dt_e_s, d.itens_json FROM sped_documento d JOIN sped_arquivo a ON a.id = d.arquivo_id
+    WHERE d.registro = 'C100' AND d.ind_oper = '0' AND (d.estabelecimento = ? OR a.cnpj = ?) AND d.cod_sit IN ('00', '01', '06', '07', '08')\`).all(empresa, empresa) as { chave: string | null; dt_doc: string | null; dt_e_s: string | null; itens_json: string }[];
+  for (const d of docs) {
+    const dt = dataSped(d.dt_e_s || d.dt_doc || '');
+    if (!dt || dt > data) continue;
+    for (const it of JSON.parse(d.itens_json) as { campos: Record<string, string> }[]) {
+      const c = it.campos;
+      if ((c.COD_ITEM ?? '').trim() !== codItem) continue;
+      const nItem = Number(c.NUM_ITEM) || null;
+      const id = \`\${d.chave ?? dt}|\${nItem}\`;
+      if (vistas.has(id)) continue; // a mesma nota na EFD ICMS/IPI e na EFD Contribuições, ou em retificadora
+      vistas.add(id);
+      const x = d.chave && nItem ? (xmlItem.get(d.chave, nItem) as { cst_pis: string | null; cfop: string | null; v_pis: string | null; v_cofins: string | null } | undefined) : undefined;
+      const cstNota = x?.cst_pis?.trim() || null;
+      const cstSped = c.CST_PIS?.trim() || null;
+      const cfop = c.CFOP?.trim() || x?.cfop || null;
+      out.push({
+        chave: d.chave, nItem, data: dt, qtd: (c.QTD ?? '0').replace(/\\./g, '').replace(',', '.') || '0', cfop,
+        cst: cstNota ?? cstSped, fonteCst: cstNota ? 'nota' : cstSped ? 'sped' : null,
+        classe: cstNota ? classeFornecedor(cstNota) : cstSped ? classeEntrada(cstSped) : 'duvida',
+        importacao: (cfop ?? '').startsWith('3'),
+        pisCofins: x && (x.v_pis || x.v_cofins) ? new Decimal(x.v_pis || 0).plus(x.v_cofins || 0).toFixed(2) : null,
+      });
+    }
+  }
+  if (out.length) return out;
+  // Sem SPED: o código do item na NF-e de entrada (vale quando a empresa usa o mesmo código do fornecedor).
+  const xml = db.prepare(\`SELECT d.chave, substr(d.dh_emissao, 1, 10) data, i.n_item, i.q_com, i.cfop, i.cst_pis, i.v_pis, i.v_cofins FROM item i JOIN documento d ON d.id = i.documento_id
+    WHERE d.empresa_cnpj = ? AND d.papel IN ('entrada_terceiros', 'entrada_propria') AND d.situacao = 'ativo' AND i.c_prod = ? AND substr(d.dh_emissao, 1, 10) <= ?\`).all(empresa, codItem, data) as { chave: string; data: string; n_item: number; q_com: string | null; cfop: string | null; cst_pis: string | null; v_pis: string | null; v_cofins: string | null }[];
+  return xml.map((x) => ({
+    chave: x.chave, nItem: x.n_item, data: x.data, qtd: x.q_com ?? '0', cfop: x.cfop, cst: x.cst_pis, fonteCst: x.cst_pis ? 'nota' as const : null,
+    classe: x.cst_pis ? classeFornecedor(x.cst_pis) : 'duvida' as Classe, importacao: (x.cfop ?? '').startsWith('3'),
+    pisCofins: x.v_pis || x.v_cofins ? new Decimal(x.v_pis || 0).plus(x.v_cofins || 0).toFixed(2) : null,
+  }));
+}
+
+/** Escolhe as compras que comprovam o estoque: PEPS = as mais recentes até cobrir a quantidade; custo médio = todas de 2026 (ou, sem elas, as mais recentes). */
+export function escolherCompras(compras: Compra[], qtd: string, criterio: CriterioCusto): Compra[] {
+  const recentes = [...compras].sort((a, b) => b.data.localeCompare(a.data));
+  if (criterio === 'custo_medio') {
+    const ano = recentes.filter((c) => c.data >= '2026-01-01');
+    if (ano.length) return ano;
+  }
+  const out: Compra[] = [];
+  let soma = new Decimal(0);
+  for (const c of recentes) { out.push(c); soma = soma.plus(c.qtd || 0); if (soma.gte(qtd || 0)) break; }
+  return out;
+}
+
+export interface Decisao { decisao: 'entra' | 'nao_entra'; origem: 'nacional' | 'importado' | null; valorInformado: string | null; creditoImportado: string | null; justificativa: string; por: string; em: string }
+
+export interface ItemCalculado {
+  linha: number; codItem: string; descricao: string | null; ncm: string | null; tipoItem: string | null; unid: string | null; qtd: string;
+  valor: string; origem: 'nacional' | 'importado' | null; situacao: 'entra' | 'nao_entra' | 'revisar'; hipotese: 'I' | 'II' | 'III' | null;
+  motivo: string; baseLegal: string; baseCredito: string; credito: string; compras: Compra[]; decisaoManual: boolean;
+}
+
+export interface Parametros { regime: RegimePisCofins; criterio: CriterioCusto; percentualMisto: string | null }
+
+const d2 = (v: Decimal.Value): string => new Decimal(v).toDecimalPlaces(2, Decimal.ROUND_HALF_UP).toFixed(2);
+
+/** Classifica um item do inventário e calcula o crédito. Pura: recebe as compras já levantadas. */
+export function classificarItem(it: ItemInventario, compras: Compra[], p: Parametros, decisao: Decisao | null): ItemCalculado {
+  const valor = it.vlItemIr ?? it.vlItem;
+  const base = { linha: it.linha, codItem: it.codItem, descricao: it.descricao, ncm: it.ncm, tipoItem: it.tipoItem, unid: it.unid, qtd: it.qtd, valor, compras, decisaoManual: false };
+  const origemCompras = compras.length ? (compras.every((c) => c.importacao) ? 'importado' : compras.some((c) => c.importacao) ? null : 'nacional') : null;
+  const origem = it.origem ?? origemCompras;
+  const fora = (motivo: string, baseLegal: string): ItemCalculado => ({ ...base, origem, situacao: 'nao_entra', hipotese: null, motivo, baseLegal, baseCredito: '0.00', credito: '0.00' });
+  const revisar = (motivo: string, baseLegal: string): ItemCalculado => ({ ...base, origem, situacao: 'revisar', hipotese: null, motivo, baseLegal, baseCredito: '0.00', credito: '0.00' });
+
+  if (decisao) {
+    if (decisao.decisao === 'nao_entra') return { ...fora(\`Decisão manual: \${decisao.justificativa} (\${decisao.por})\`, BL.manual), decisaoManual: true };
+    const orig = decisao.origem ?? origem;
+    const v = decisao.valorInformado ?? valor;
+    if (orig === 'importado') {
+      if (!decisao.creditoImportado) return { ...revisar('Decisão manual de incluir item importado sem o valor de PIS/COFINS-Importação pago', BL.valor), decisaoManual: true };
+      return { ...base, valor: v, origem: orig, situacao: 'entra', hipotese: null, motivo: \`Decisão manual: \${decisao.justificativa} (\${decisao.por})\`, baseLegal: BL.manual, baseCredito: '0.00', credito: d2(decisao.creditoImportado), decisaoManual: true };
+    }
+    return { ...base, valor: v, origem: orig ?? 'nacional', situacao: 'entra', hipotese: null, motivo: \`Decisão manual: \${decisao.justificativa} (\${decisao.por})\`, baseLegal: BL.manual, baseCredito: d2(v), credito: d2(new Decimal(v).times(PERCENTUAL_NACIONAL)), decisaoManual: true };
+  }
+
+  if (it.indProp === '2') return fora('Bem de terceiros em poder da empresa', BL.terceiros);
+  if (it.tipoItem === '07' || it.tipoItem === '08' || it.tipoItem === '09') return fora(\`\${TIPO_ITEM[it.tipoItem]}: não dá direito ao crédito\`, BL.excl);
+  if (it.tipoItem === '03' || it.tipoItem === '04') return revisar(\`\${TIPO_ITEM[it.tipoItem]}: informe o custo só da matéria-prima e da embalagem\`, BL.acabado);
+  if (new Decimal(valor).lte(0)) return fora('Item sem valor no inventário', BL.valor);
+  if (p.regime === 'nao_informado') return revisar('Informe o regime de PIS/Cofins da empresa em 2026 no cadastro', BL.hipI);
+  if (!compras.length) return revisar('Nenhuma nota de compra encontrada para o item (SPED nem XML)', BL.documento);
+  if (origem === null) return revisar('Compras nacionais e importadas para o mesmo item: separe a origem', BL.valor);
+  const classes = new Set(compras.map((c) => c.classe));
+  if (classes.size > 1) return revisar(\`As compras do item têm tratamentos de PIS/COFINS diferentes (CST \${[...new Set(compras.map((c) => c.cst ?? '?'))].join(', ')})\`, BL.excl);
+  const classe = [...classes][0] as Classe;
+  if (classe === 'duvida') return revisar(\`CST de PIS/COFINS da compra não permite decidir (\${[...new Set(compras.map((c) => c.cst ?? 'não informado'))].join(', ')})\`, BL.excl);
+  if (classe === 'excluido') return fora(\`Compra com alíquota zero, isenção, suspensão ou sem incidência de PIS/COFINS (CST \${compras[0]?.cst})\`, BL.excl);
+
+  let hipotese: 'I' | 'II' | 'III';
+  let fracao = new Decimal(1);
+  if (classe === 'mono_st') hipotese = 'II';
+  else if (p.regime === 'cumulativo') hipotese = 'I';
+  else if (p.regime === 'nao_cumulativo') return fora('Compra tributada no regime não cumulativo: já deu crédito de PIS/COFINS', BL.hipI);
+  else {
+    if (p.percentualMisto === null) return revisar('Regime misto: informe o percentual de 2026 sem crédito (rateio)', BL.hipIII);
+    hipotese = 'III';
+    fracao = new Decimal(p.percentualMisto).div(100);
+  }
+  const baseLegal = hipotese === 'I' ? BL.hipI : hipotese === 'II' ? BL.hipII : BL.hipIII;
+  const motHip = hipotese === 'II' ? \`Compra monofásica ou com substituição tributária (CST \${compras[0]?.cst}); conferir se o produto está nas leis do art. 381, II\`
+    : hipotese === 'I' ? 'Empresa no regime cumulativo em 2026: compra sem crédito de PIS/COFINS'
+    : \`Regime misto: parcela de \${p.percentualMisto}% sem crédito em 2026\`;
+  if (origem === 'importado') {
+    const pago = compras.reduce((t, c) => t.plus(c.pisCofins ?? 0), new Decimal(0));
+    const qtdCompras = compras.reduce((t, c) => t.plus(c.qtd || 0), new Decimal(0));
+    if (pago.lte(0) || qtdCompras.lte(0)) return revisar('Item importado sem o PIS/COFINS-Importação pago na nota de importação', BL.valor);
+    const prop = Decimal.min(1, new Decimal(it.qtd || 0).div(qtdCompras));
+    const cred = pago.times(prop).times(fracao);
+    return { ...base, origem, situacao: 'entra', hipotese, motivo: \`\${motHip}. Importado: PIS/COFINS-Importação pagos proporcionais à quantidade em estoque; conferir o adicional da COFINS-Importação (vedado)\`, baseLegal: \`\${baseLegal}; \${BL.valor}\`, baseCredito: '0.00', credito: d2(cred) };
+  }
+  const bc = new Decimal(valor).times(fracao);
+  return { ...base, origem, situacao: 'entra', hipotese, motivo: motHip, baseLegal: \`\${baseLegal}; \${BL.valor}\`, baseCredito: d2(bc), credito: d2(bc.times(PERCENTUAL_NACIONAL)) };
+}
+
+export interface ResultadoCalculo {
+  calculoId: number; empresa: string; regime: RegimePisCofins; criterio: CriterioCusto; totalInventario: string;
+  baseNacional: string; creditoNacional: string; creditoImportado: string; creditoTotal: string;
+  itens: { entra: number; revisar: number; naoEntra: number }; avisos: string[]; provisorio: true;
+}
+
+/** Calcula e grava o crédito de uma empresa a partir do inventário. */
+export function calcularCreditoEstoque(db: DatabaseSync, empresa: string, inv: Inventario, op: { por: string; percentualMisto?: string | null; fontePercentual?: string | null }): ResultadoCalculo {
+  if (!op.por.trim()) throw new Error('informe o responsável pelo cálculo');
+  const emp = obterEmpresa(db, empresa);
+  if (!emp) throw new Error(\`empresa \${empresa} não cadastrada\`);
+  const pct = op.percentualMisto?.toString().trim().replace(',', '.') || null;
+  if (pct !== null && (!/^\\d+(\\.\\d+)?$/.test(pct) || Number(pct) > 100)) throw new Error('percentual do regime misto deve ser um número de 0 a 100');
+  if (emp.regimePisCofins2026 === 'misto' && pct !== null && !op.fontePercentual?.trim()) throw new Error('informe a fonte do percentual do regime misto (ex.: EFD Contribuições de 2026, rateio)');
+  const avisos = [...inv.avisos];
+  if (emp.criterioCusto === 'nao_informado') avisos.push('Critério de custo não informado no cadastro: as notas foram escolhidas como PEPS (compras mais recentes)');
+  if (emp.regimePisCofins2026 === 'nao_informado') avisos.push('Regime de PIS/Cofins de 2026 não informado no cadastro: os itens ficaram em revisar');
+  const criterio: CriterioCusto = emp.criterioCusto === 'nao_informado' ? 'peps' : emp.criterioCusto;
+  const decisoes = new Map((db.prepare('SELECT * FROM estoque_decisao WHERE empresa_cnpj = ? AND data_inv = ?').all(emp.cnpj, inv.dtInv) as { cod_item: string; decisao: 'entra' | 'nao_entra'; origem: 'nacional' | 'importado' | null; valor_informado: string | null; credito_importado: string | null; justificativa: string; por: string; em: string }[])
+    .map((d) => [d.cod_item, { decisao: d.decisao, origem: d.origem, valorInformado: d.valor_informado, creditoImportado: d.credito_importado, justificativa: d.justificativa, por: d.por, em: d.em } satisfies Decisao]));
+  const p: Parametros = { regime: emp.regimePisCofins2026, criterio, percentualMisto: emp.regimePisCofins2026 === 'misto' ? pct : null };
+  const itens = inv.itens.map((it) => classificarItem(it, escolherCompras(comprasDoItem(db, emp.cnpj, it.codItem, inv.dtInv), it.qtd, criterio), p, decisoes.get(it.codItem) ?? null));
+  const soma = (f: (i: ItemCalculado) => boolean, campo: 'baseCredito' | 'credito'): Decimal => itens.filter((i) => i.situacao === 'entra' && f(i)).reduce((t, i) => t.plus(i[campo]), new Decimal(0));
+  const baseNac = soma((i) => i.origem !== 'importado', 'baseCredito');
+  const credNac = soma((i) => i.origem !== 'importado', 'credito');
+  const credImp = soma((i) => i.origem === 'importado', 'credito');
+  const total = credNac.plus(credImp);
+  const conta = { entra: itens.filter((i) => i.situacao === 'entra').length, revisar: itens.filter((i) => i.situacao === 'revisar').length, naoEntra: itens.filter((i) => i.situacao === 'nao_entra').length };
+  const id = transacao(db, () => {
+    const r = db.prepare(\`INSERT INTO estoque_calculo (empresa_cnpj, data_inv, fonte, arquivo_nome, sped_arquivo_id, regime_pis_cofins, criterio_custo, percentual_misto, fonte_percentual, total_inventario,
+        base_nacional, credito_nacional, credito_importado, credito_total, itens_entra, itens_revisar, itens_nao_entra, avisos_json, calculado_em, calculado_por) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)\`)
+      .run(emp.cnpj, inv.dtInv, inv.fonte, inv.nomeArquivo, inv.arquivoId, emp.regimePisCofins2026, emp.criterioCusto, p.percentualMisto, op.fontePercentual?.trim() || null, d2(inv.vlInv),
+        d2(baseNac), d2(credNac), d2(credImp), d2(total), conta.entra, conta.revisar, conta.naoEntra, JSON.stringify(avisos), new Date().toISOString(), op.por.trim());
+    const cid = Number(r.lastInsertRowid);
+    const ins = db.prepare(\`INSERT INTO estoque_item (calculo_id, linha, cod_item, descricao, ncm, tipo_item, unid, qtd, valor, origem, situacao, hipotese, motivo, base_legal, base_credito, credito, compras_json, decisao_manual)
+      VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)\`);
+    for (const i of itens) ins.run(cid, i.linha, i.codItem, i.descricao, i.ncm, i.tipoItem, i.unid, i.qtd, i.valor, i.origem, i.situacao, i.hipotese, i.motivo, i.baseLegal, i.baseCredito, i.credito, JSON.stringify(i.compras), i.decisaoManual ? 1 : 0);
+    return cid;
+  });
+  return { calculoId: id, empresa: emp.cnpj, regime: emp.regimePisCofins2026, criterio: emp.criterioCusto, totalInventario: d2(inv.vlInv), baseNacional: d2(baseNac), creditoNacional: d2(credNac), creditoImportado: d2(credImp), creditoTotal: d2(total), itens: conta, avisos, provisorio: true };
+}
+
+/** Registra a decisão manual de um item (vale nos próximos cálculos da mesma empresa e data). */
+export function decidirItem(db: DatabaseSync, d: { empresa: string; dataInv?: string; codItem: string; decisao: 'entra' | 'nao_entra'; origem?: 'nacional' | 'importado' | null; valorInformado?: string | null; creditoImportado?: string | null; justificativa: string; por: string }): void {
+  if (!d.justificativa.trim() || !d.por.trim()) throw new Error('toda decisão manual precisa de justificativa e responsável');
+  if (!['entra', 'nao_entra'].includes(d.decisao)) throw new Error('decisão deve ser "entra" ou "nao_entra"');
+  for (const [k, v] of [['valor informado', d.valorInformado], ['crédito de importação', d.creditoImportado]] as const) {
+    if (v != null && v !== '' && !/^\\d+(\\.\\d{1,2})?$/.test(String(v))) throw new Error(\`\${k} deve ser decimal com até 2 casas (ex.: 1500.00)\`);
+  }
+  if (d.decisao === 'entra' && d.origem === 'importado' && !d.creditoImportado) throw new Error('item importado: informe o PIS/COFINS-Importação pago que cabe ao estoque');
+  db.prepare(\`INSERT INTO estoque_decisao (empresa_cnpj, data_inv, cod_item, decisao, origem, valor_informado, credito_importado, justificativa, por, em) VALUES (?,?,?,?,?,?,?,?,?,?)
+    ON CONFLICT (empresa_cnpj, data_inv, cod_item) DO UPDATE SET decisao = excluded.decisao, origem = excluded.origem, valor_informado = excluded.valor_informado,
+      credito_importado = excluded.credito_importado, justificativa = excluded.justificativa, por = excluded.por, em = excluded.em\`)
+    .run(d.empresa, d.dataInv ?? DATA_INVENTARIO, d.codItem, d.decisao, d.origem ?? null, d.valorInformado || null, d.creditoImportado || null, d.justificativa.trim(), d.por.trim(), new Date().toISOString());
+}
+
+export function removerDecisao(db: DatabaseSync, empresa: string, codItem: string, dataInv = DATA_INVENTARIO): void {
+  db.prepare('DELETE FROM estoque_decisao WHERE empresa_cnpj = ? AND data_inv = ? AND cod_item = ?').run(empresa, dataInv, codItem);
+}
+
+const somarMes = (comp: string, n: number): string => { const [a, m] = comp.split('-').map(Number) as [number, number]; const t = a * 12 + (m - 1) + n; return \`\${Math.floor(t / 12)}-\${String((t % 12) + 1).padStart(2, '0')}\`; };
+
+/** Parcelas mensais iguais a partir do mês seguinte ao da apropriação; a última absorve o arredondamento (art. 381, § 4º, II). */
+export function parcelas(total: string, apropriacao: string): { competencia: string; valor: string }[] {
+  const t = new Decimal(total);
+  const p = t.div(PARCELAS).toDecimalPlaces(2, Decimal.ROUND_DOWN);
+  return Array.from({ length: PARCELAS }, (_, i) => ({ competencia: somarMes(apropriacao, i + 1), valor: (i === PARCELAS - 1 ? t.minus(p.times(PARCELAS - 1)) : p).toFixed(2) }));
+}
+
+/** Apropria o crédito de um cálculo: lança as 12 parcelas como ajustes de crédito de CBS (valor negativo reduz o saldo). */
+export function apropriarCredito(db: DatabaseSync, calculoId: number, competencia: string, por: string): { ajustes: number[]; parcelas: { competencia: string; valor: string }[] } {
+  if (!/^\\d{4}-(0[1-9]|1[0-2])$/.test(competencia)) throw new Error('competência da apropriação inválida (use AAAA-MM)');
+  if (competencia < '2027-01' || competencia > PRAZO_APROPRIACAO) throw new Error('o crédito deve ser apropriado de janeiro a junho de 2027 (LC 214/2025, art. 381, § 4º, I)');
+  const c = db.prepare('SELECT * FROM estoque_calculo WHERE id = ?').get(calculoId) as { empresa_cnpj: string; credito_total: string; itens_revisar: number; apropriado_em: string | null } | undefined;
+  if (!c) throw new Error(\`cálculo \${calculoId} não encontrado\`);
+  if (c.apropriado_em) throw new Error(\`este cálculo já foi apropriado em \${c.apropriado_em}\`);
+  const outro = db.prepare('SELECT id FROM estoque_calculo WHERE empresa_cnpj = ? AND apropriado_em IS NOT NULL').get(c.empresa_cnpj) as { id: number } | undefined;
+  if (outro) throw new Error(\`a empresa já tem o crédito apropriado pelo cálculo \${outro.id}: revogue as parcelas dele antes\`);
+  if (c.itens_revisar > 0) throw new Error(\`há \${c.itens_revisar} item(ns) em revisar: decida cada um e calcule de novo antes de apropriar\`);
+  if (new Decimal(c.credito_total).lte(0)) throw new Error('não há crédito a apropriar');
+  const lista = parcelas(c.credito_total, competencia);
+  return transacao(db, () => {
+    const ajustes = lista.map((p, i) => adicionarAjuste(db, {
+      empresa: c.empresa_cnpj, competencia: p.competencia, tributo: 'CBS', valor: \`-\${p.valor}\`, tipo: 'credito_presumido_estoque',
+      descricao: \`Crédito presumido sobre o estoque de 31/12/2026 — parcela \${i + 1}/\${PARCELAS} (cálculo \${calculoId}, apropriado em \${competencia})\`,
+      fundamentacao: 'LC 214/2025, art. 381, § 4º, II e III; Decreto 12.955/2026, art. 607, § 4º (regra provisória)', por,
+    }));
+    db.prepare('UPDATE estoque_calculo SET apropriado_em = ?, apropriado_registro = ?, apropriado_por = ? WHERE id = ?').run(competencia, new Date().toISOString(), por, calculoId);
+    return { ajustes, parcelas: lista };
+  });
+}
+`,"../../packages/nucleo/src/estoque/estorno.ts":`// Estorno do crédito presumido de CBS sobre o estoque pelas devoluções de compra feitas a partir de 01/01/2027
+// (Decreto 12.955/2026, art. 611). REGRA PROVISÓRIA: proporção da quantidade devolvida sobre a quantidade do inventário,
+// limitada ao crédito do item. Devolução que cita nota de compra de 2027 em diante não é do estoque de abertura e fica de fora.
+import type { DatabaseSync } from 'node:sqlite';
+import { Decimal } from 'decimal.js';
+import { adicionarAjuste } from '../apuracao/executar.ts';
+import { refsDaNota } from '../apuracao/devolucoes.ts';
+import { transacao } from '../db/banco.ts';
+
+/** CFOP de devolução de compra (para comercialização, industrialização, com ST, combustíveis): 5/6/7 + 201, 202, 208-210, 410-413, 660-662. */
+export const CFOP_DEVOLUCAO_COMPRA = /^[567](20[12]|20[89]|210|41[0-3]|66[0-2])$/;
+const BASE = 'Decreto 12.955/2026, art. 611 (regra provisória)';
+
+export interface Estorno {
+  chave: string; nItem: number; numero: string | null; data: string; competencia: string; codItem: string; descricao: string | null; cfop: string;
+  qtd: string; valor: string; situacao: 'pendente' | 'lancado' | 'fora';
+  motivo: string; ajusteId: number | null;
+}
+
+/** Devoluções de compra da empresa desde 01/01/2027 que atingem itens que entraram no crédito apropriado. */
+export function estornosDoEstoque(db: DatabaseSync, calculoId: number): { calculo: number; estornos: Estorno[]; totalPendente: string; totalLancado: string } {
+  const c = db.prepare('SELECT empresa_cnpj, apropriado_em FROM estoque_calculo WHERE id = ?').get(calculoId) as { empresa_cnpj: string; apropriado_em: string | null } | undefined;
+  if (!c) throw new Error(\`cálculo \${calculoId} não encontrado\`);
+  const itens = new Map((db.prepare("SELECT cod_item, qtd, credito FROM estoque_item WHERE calculo_id = ? AND situacao = 'entra' AND CAST(credito AS REAL) > 0").all(calculoId) as { cod_item: string; qtd: string; credito: string }[]).map((i) => [i.cod_item, i]));
+  if (!itens.size) return { calculo: calculoId, estornos: [], totalPendente: '0.00', totalLancado: '0.00' };
+  const lancados = new Map((db.prepare('SELECT chave, n_item, valor, ajuste_id FROM estoque_estorno').all() as { chave: string; n_item: number; valor: string; ajuste_id: number }[]).map((e) => [\`\${e.chave}|\${e.n_item}\`, e]));
+  const devs = db.prepare(\`SELECT d.chave, d.numero, substr(d.dh_emissao, 1, 10) data, d.competencia, d.dados_json, d.xml_bruto, i.n_item, i.c_prod, i.x_prod, i.cfop, i.q_com
+    FROM item i JOIN documento d ON d.id = i.documento_id
+    WHERE d.empresa_cnpj = ? AND d.papel = 'saida' AND d.situacao = 'ativo' AND substr(d.dh_emissao, 1, 10) >= '2027-01-01'
+    ORDER BY d.dh_emissao, i.n_item\`).all(c.empresa_cnpj) as { chave: string; numero: string | null; data: string; competencia: string; dados_json: string; xml_bruto: string | null; n_item: number; c_prod: string | null; x_prod: string | null; cfop: string | null; q_com: string | null }[];
+  const dataCompra = db.prepare('SELECT substr(dh_emissao, 1, 10) data FROM documento WHERE chave = ?');
+  const jaUsado = new Map<string, Decimal>(); // estorno acumulado por item, para não passar do crédito
+  const out: Estorno[] = [];
+  for (const d of devs) {
+    if (!CFOP_DEVOLUCAO_COMPRA.test(d.cfop ?? '')) continue;
+    const it = itens.get((d.c_prod ?? '').trim());
+    if (!it) continue;
+    const base = { chave: d.chave, nItem: d.n_item, numero: d.numero, data: d.data, competencia: d.competencia, codItem: it.cod_item, descricao: d.x_prod, cfop: d.cfop ?? '', qtd: d.q_com ?? '0' };
+    const refs = refsDaNota({ refNFe: (JSON.parse(d.dados_json) as { refNFe?: string[] }).refNFe ?? [] }, d.xml_bruto);
+    const novas = refs.filter((r) => ((dataCompra.get(r) as { data: string } | undefined)?.data ?? '') >= '2027-01-01');
+    if (refs.length && novas.length === refs.length) { out.push({ ...base, valor: '0.00', situacao: 'fora', motivo: 'Devolve compra feita a partir de 2027: o bem não era do estoque de 31/12/2026', ajusteId: null }); continue; }
+    const credito = new Decimal(it.credito);
+    const usado = jaUsado.get(it.cod_item) ?? new Decimal(0);
+    const prop = new Decimal(it.qtd).gt(0) ? Decimal.min(1, new Decimal(d.q_com || 0).div(it.qtd)) : new Decimal(0);
+    const valor = Decimal.min(credito.minus(usado), credito.times(prop)).toDecimalPlaces(2, Decimal.ROUND_HALF_UP);
+    const lanc = lancados.get(\`\${d.chave}|\${d.n_item}\`);
+    const v = lanc ? new Decimal(lanc.valor) : valor;
+    jaUsado.set(it.cod_item, usado.plus(v));
+    if (v.lte(0) && !lanc) { out.push({ ...base, valor: '0.00', situacao: 'fora', motivo: 'O crédito deste item já foi todo estornado', ajusteId: null }); continue; }
+    out.push({ ...base, valor: v.toFixed(2), situacao: lanc ? 'lancado' : 'pendente', motivo: \`Estorno proporcional: \${d.q_com} de \${it.qtd} do inventário sobre o crédito do item (\${credito.toFixed(2)})\`, ajusteId: lanc?.ajuste_id ?? null });
+  }
+  const soma = (s: Estorno['situacao']): string => out.filter((e) => e.situacao === s).reduce((t, e) => t.plus(e.valor), new Decimal(0)).toFixed(2);
+  return { calculo: calculoId, estornos: out, totalPendente: soma('pendente'), totalLancado: soma('lancado') };
+}
+
+/** Lança os estornos pendentes como ajustes de CBS (valor positivo: aumenta o saldo a recolher), na competência de cada devolução. */
+export function lancarEstornos(db: DatabaseSync, calculoId: number, por: string): { lancados: number; total: string } {
+  if (!por.trim()) throw new Error('informe o responsável');
+  const c = db.prepare('SELECT apropriado_em FROM estoque_calculo WHERE id = ?').get(calculoId) as { apropriado_em: string | null } | undefined;
+  if (!c?.apropriado_em) throw new Error('o crédito deste cálculo ainda não foi apropriado: não há o que estornar');
+  const pend = estornosDoEstoque(db, calculoId).estornos.filter((e) => e.situacao === 'pendente');
+  if (!pend.length) throw new Error('não há estornos pendentes');
+  return transacao(db, () => {
+    const ins = db.prepare('INSERT INTO estoque_estorno (calculo_id, chave, n_item, cod_item, competencia, qtd, valor, ajuste_id, lancado_em, lancado_por) VALUES (?,?,?,?,?,?,?,?,?,?)');
+    let total = new Decimal(0);
+    for (const e of pend) {
+      const emp = (db.prepare('SELECT empresa_cnpj FROM estoque_calculo WHERE id = ?').get(calculoId) as { empresa_cnpj: string }).empresa_cnpj;
+      const id = adicionarAjuste(db, { empresa: emp, competencia: e.competencia, tributo: 'CBS', valor: e.valor, tipo: 'estorno_credito_estoque',
+        descricao: \`Estorno do crédito presumido do estoque: devolução NF \${e.numero ?? ''} item \${e.nItem} (\${e.codItem}) — cálculo \${calculoId}\`, fundamentacao: BASE, por });
+      ins.run(calculoId, e.chave, e.nItem, e.codItem, e.competencia, e.qtd, e.valor, id, new Date().toISOString(), por);
+      total = total.plus(e.valor);
+    }
+    return { lancados: pend.length, total: total.toFixed(2) };
+  });
+}
+`,"../../packages/nucleo/src/estoque/inventario.ts":`// Inventário de 31/12/2026 para o crédito presumido de CBS sobre o estoque — etapa 2 de docs/DESENHO-CREDITO-ESTOQUE.md.
+// Base legal: LC 214/2025, art. 381; Decreto 12.955/2026, arts. 606, 608, 609 e 610.
+//  - o inventário é o de 31/12/2026 (art. 608, § 1º: 1º/01/2027 não serve);
+//  - bens de terceiros em poder da empresa não entram (art. 606, § 1º) — no SPED, H010 IND_PROP = 2;
+//  - o valor é o do custo pelas regras do IRPJ (art. 609): no SPED, VL_ITEM_IR quando informado, senão VL_ITEM.
+// Fontes: o Bloco H da EFD ICMS/IPI já importada (fica guardada no banco) ou uma planilha no modelo do programa.
+import type { DatabaseSync } from 'node:sqlite';
+import { gunzipSync } from 'node:zlib';
+import ExcelJS from 'exceljs';
+import { dataSped, decodificar, lerSped, nomear, valorSped, type ArquivoSped } from '../sped/leitor.ts';
+
+export const DATA_INVENTARIO = '2026-12-31';
+
+/** Tipo do item do registro 0200 (Guia EFD ICMS/IPI 3.2.4, campo 07). */
+export const TIPO_ITEM: Record<string, string> = {
+  '00': 'Mercadoria para revenda', '01': 'Matéria-prima', '02': 'Embalagem', '03': 'Produto em processo', '04': 'Produto acabado',
+  '05': 'Subproduto', '06': 'Produto intermediário', '07': 'Material de uso e consumo', '08': 'Ativo imobilizado', '09': 'Serviços',
+  '10': 'Outros insumos', '99': 'Outras',
+};
+
+export interface ItemInventario {
+  /** Linha do arquivo (SPED) ou da planilha, para a memória de cálculo. */
+  linha: number;
+  codItem: string;
+  descricao: string | null;
+  ncm: string | null;
+  /** Código do 0200 (00 revenda … 08 imobilizado); null se a fonte não informa. */
+  tipoItem: string | null;
+  unid: string | null;
+  qtd: string;
+  vlUnit: string;
+  /** Valor do item no inventário. */
+  vlItem: string;
+  /** Valor para o IRPJ (art. 609); null quando a fonte não informa (vale o vlItem). */
+  vlItemIr: string | null;
+  /** 0 = da empresa e em seu poder; 1 = da empresa com terceiros; 2 = de terceiros com a empresa. */
+  indProp: '0' | '1' | '2';
+  /** Origem informada na planilha (nacional/importado); null no SPED (vem da nota de compra). */
+  origem: 'nacional' | 'importado' | null;
+}
+
+export interface Inventario {
+  fonte: 'sped' | 'planilha';
+  /** sped_arquivo.id quando veio de SPED guardado. */
+  arquivoId: number | null;
+  nomeArquivo: string | null;
+  cnpj: string | null;
+  dtInv: string; // AAAA-MM-DD
+  motInv: string | null;
+  /** Valor total declarado (H005 VL_INV); na planilha, a soma das linhas. */
+  vlInv: string;
+  itens: ItemInventario[];
+  avisos: string[];
+}
+
+const num = (v: string | undefined): string => valorSped(v);
+
+/** Inventário do Bloco H de um arquivo SPED lido: o H005 com a data pedida e motivo 01 (final do período). */
+export function inventarioDoSped(sped: ArquivoSped, data = DATA_INVENTARIO): Omit<Inventario, 'arquivoId' | 'nomeArquivo'> | null {
+  if (sped.tipo !== 'icms_ipi') return null;
+  const cad = new Map<string, Record<string, string>>();
+  for (const l of sped.linhas) if (l.reg === '0200') { const c = nomear('icms_ipi', l); cad.set(c.COD_ITEM ?? '', c); }
+  let atual: Inventario | null = null;
+  const achados: Inventario[] = [];
+  for (const l of sped.linhas) {
+    if (l.reg === 'H005') {
+      const c = nomear('icms_ipi', l);
+      atual = { fonte: 'sped', arquivoId: null, nomeArquivo: null, cnpj: sped.cnpj, dtInv: dataSped(c.DT_INV ?? ''), motInv: c.MOT_INV ?? null, vlInv: num(c.VL_INV), itens: [], avisos: [] };
+      achados.push(atual);
+      continue;
+    }
+    if (l.reg === 'H010' && atual) {
+      const c = nomear('icms_ipi', l);
+      const p = cad.get(c.COD_ITEM ?? '');
+      const ind = (c.IND_PROP ?? '0').trim();
+      atual.itens.push({
+        linha: l.linha, codItem: (c.COD_ITEM ?? '').trim(), descricao: p?.DESCR_ITEM?.trim() || null, ncm: p?.COD_NCM?.trim() || null,
+        tipoItem: p?.TIPO_ITEM?.trim() || null, unid: c.UNID?.trim() || null, qtd: num(c.QTD), vlUnit: num(c.VL_UNIT), vlItem: num(c.VL_ITEM),
+        vlItemIr: c.VL_ITEM_IR?.trim() ? num(c.VL_ITEM_IR) : null, indProp: ind === '1' || ind === '2' ? ind : '0', origem: null,
+      });
+      continue;
+    }
+    if (atual && !/^H0[1-9]\\d$/.test(l.reg)) atual = null; // H020/H030 são filhos; outro registro fecha o inventário
+  }
+  const r = achados.find((i) => i.dtInv === data && i.motInv === '01') ?? null;
+  if (!r) return null;
+  const soma = r.itens.reduce((t, i) => t + Number(i.vlItem), 0);
+  if (Math.abs(soma - Number(r.vlInv)) > 0.01) r.avisos.push(\`a soma dos itens (H010) difere do valor total do inventário (H005): \${soma.toFixed(2)} × \${r.vlInv}\`);
+  const semCad = r.itens.filter((i) => i.tipoItem === null).length;
+  if (semCad) r.avisos.push(\`\${semCad} item(ns) sem cadastro 0200 no arquivo (sem descrição, NCM e tipo do item)\`);
+  const { arquivoId: _a, nomeArquivo: _n, ...resto } = r;
+  return resto;
+}
+
+/**
+ * Procura o inventário da data nos SPED (EFD ICMS/IPI) já guardados da empresa. O de 31/12 costuma ir na EFD de dezembro,
+ * janeiro ou fevereiro (Guia 3.2.4, registro H001). Prefere o arquivo mais recente (retificadora / data do arquivo).
+ */
+export function inventarioDoBanco(db: DatabaseSync, cnpj: string, data = DATA_INVENTARIO): Inventario | null {
+  const meses = [0, 1, 2].map((k) => { const d = new Date(\`\${data}T12:00:00Z\`); d.setUTCMonth(d.getUTCMonth() + k, 1); return d.toISOString().slice(0, 7); });
+  const arquivos = db.prepare(\`SELECT id, nome_arquivo FROM sped_arquivo WHERE tipo = 'icms_ipi' AND cnpj = ? AND competencia IN (?, ?, ?)
+    ORDER BY competencia DESC, retificadora DESC, coalesce(modificado_em, importado_em) DESC, id DESC\`).all(cnpj, ...meses) as { id: number; nome_arquivo: string }[];
+  const blob = db.prepare('SELECT conteudo FROM sped_arquivo WHERE id = ?');
+  for (const a of arquivos) {
+    const conteudo = (blob.get(a.id) as { conteudo: Uint8Array }).conteudo;
+    const inv = inventarioDoSped(lerSped(decodificar(new Uint8Array(gunzipSync(conteudo)))), data);
+    if (inv) return { ...inv, arquivoId: a.id, nomeArquivo: a.nome_arquivo };
+  }
+  return null;
+}
+
+/** Colunas do modelo de planilha de inventário (aba "Inventário"). Obrigatórias marcadas com *. */
+export const COLUNAS_PLANILHA = [
+  { chave: 'codItem', titulo: 'Código do item*' },
+  { chave: 'descricao', titulo: 'Descrição' },
+  { chave: 'ncm', titulo: 'NCM' },
+  { chave: 'tipoItem', titulo: 'Tipo do item (00 revenda, 01 matéria-prima, 02 embalagem, 03 em processo, 04 acabado…)' },
+  { chave: 'unid', titulo: 'Unidade' },
+  { chave: 'qtd', titulo: 'Quantidade*' },
+  { chave: 'vlUnit', titulo: 'Valor unitário (custo)*' },
+  { chave: 'vlItem', titulo: 'Valor total (custo)*' },
+  { chave: 'origem', titulo: 'Origem (nacional ou importado)' },
+  { chave: 'terceiros', titulo: 'De terceiros? (sim/não)' },
+] as const;
+
+/** Modelo vazio da planilha de inventário, para o usuário preencher. */
+export async function modeloPlanilha(): Promise<Uint8Array> {
+  const livro = new ExcelJS.Workbook();
+  const aba = livro.addWorksheet('Inventário');
+  aba.addRow(COLUNAS_PLANILHA.map((c) => c.titulo));
+  aba.getRow(1).font = { bold: true };
+  aba.columns.forEach((c) => { c.width = 22; });
+  const leia = livro.addWorksheet('Leia-me');
+  for (const t of [
+    'Inventário de 31/12/2026 para o crédito presumido de CBS sobre o estoque (LC 214/2025, art. 381; Decreto 12.955/2026, arts. 605 a 613).',
+    'Uma linha por item. Valor pelo custo de aquisição, pelas regras do Imposto de Renda (Decreto 12.955/2026, art. 609).',
+    'Produto acabado ou em processo: informe só o custo da matéria-prima e da embalagem (art. 609, § 2º).',
+    'Bens de terceiros em poder da empresa não entram no crédito (art. 606, § 1º): marque "sim" na última coluna.',
+    'Números com vírgula ou ponto decimal; sem separador de milhar.',
+  ]) leia.addRow([t]);
+  leia.getColumn(1).width = 120;
+  return new Uint8Array(await livro.xlsx.writeBuffer());
+}
+
+const texto = (v: unknown): string => {
+  if (v === null || v === undefined) return '';
+  if (typeof v === 'object' && v !== null && 'result' in v) return texto((v as { result: unknown }).result);
+  if (typeof v === 'object' && v !== null && 'richText' in v) return (v as { richText: { text: string }[] }).richText.map((r) => r.text).join('');
+  return String(v).trim();
+};
+const numero = (v: unknown): string | null => {
+  if (typeof v === 'number') return String(v);
+  const t = texto(v).replace(/\\s/g, '');
+  if (!t) return null;
+  const n = Number(/,\\d+$/.test(t) ? t.replace(/\\./g, '').replace(',', '.') : t);
+  return Number.isFinite(n) ? String(n) : null;
+};
+
+/** Lê a planilha de inventário (modelo do programa). Linhas com erro viram avisos e ficam de fora. */
+export async function inventarioDaPlanilha(bytes: Uint8Array, nome: string, data = DATA_INVENTARIO): Promise<Inventario> {
+  const livro = new ExcelJS.Workbook();
+  await livro.xlsx.load(bytes as never);
+  const aba = livro.getWorksheet('Inventário') ?? livro.worksheets[0];
+  if (!aba) throw new Error('a planilha não tem abas');
+  const cab = (aba.getRow(1).values as unknown[]).slice(1).map(texto);
+  const col = new Map<string, number>();
+  for (const c of COLUNAS_PLANILHA) { const i = cab.findIndex((t) => t.toLowerCase().startsWith((c.titulo.replace('*', '').split(' (')[0] ?? '').toLowerCase())); if (i >= 0) col.set(c.chave, i); }
+  const faltam = COLUNAS_PLANILHA.filter((c) => c.titulo.includes('*') && !col.has(c.chave)).map((c) => c.titulo.replace('*', ''));
+  if (faltam.length) throw new Error(\`a planilha não está no modelo do programa: faltam as colunas \${faltam.join(', ')}\`);
+  const itens: ItemInventario[] = [];
+  const avisos: string[] = [];
+  aba.eachRow({ includeEmpty: false }, (row, n) => {
+    if (n === 1) return;
+    const v = (row.values as unknown[]).slice(1);
+    const pega = (k: string): unknown => { const i = col.get(k); return i === undefined ? undefined : v[i]; };
+    const cod = texto(pega('codItem'));
+    if (!cod) return;
+    const qtd = numero(pega('qtd')); const vlUnit = numero(pega('vlUnit')); const vlItem = numero(pega('vlItem'));
+    if (qtd === null || vlUnit === null || vlItem === null) { avisos.push(\`linha \${n}: quantidade, valor unitário ou valor total sem número — linha ignorada\`); return; }
+    const orig = texto(pega('origem')).toLowerCase();
+    const terc = /^s/i.test(texto(pega('terceiros')));
+    const tipo = texto(pega('tipoItem')).slice(0, 2);
+    itens.push({
+      linha: n, codItem: cod, descricao: texto(pega('descricao')) || null, ncm: texto(pega('ncm')).replace(/\\D/g, '') || null,
+      tipoItem: /^\\d\\d$/.test(tipo) ? tipo : null, unid: texto(pega('unid')) || null, qtd, vlUnit, vlItem, vlItemIr: null,
+      indProp: terc ? '2' : '0', origem: orig.startsWith('imp') ? 'importado' : orig.startsWith('nac') ? 'nacional' : null,
+    });
+  });
+  const soma = itens.reduce((t, i) => t + Number(i.vlItem), 0);
+  return { fonte: 'planilha', arquivoId: null, nomeArquivo: nome, cnpj: null, dtInv: data, motInv: null, vlInv: soma.toFixed(2), itens, avisos };
+}
+`,"../../packages/nucleo/src/estoque/memoria.ts":`// Memória de cálculo do crédito presumido de CBS sobre o estoque, item a item (Decreto 12.955/2026, art. 606, § 3º,
+// redação do Decreto 13.194/2026). Uma aba de resumo, uma com os itens e uma com as notas de compra que comprovam cada item.
+import type { DatabaseSync } from 'node:sqlite';
+import ExcelJS from 'exceljs';
+import { TIPO_ITEM } from './inventario.ts';
+import type { Compra } from './credito.ts';
+
+const SIT: Record<string, string> = { entra: 'Entra', nao_entra: 'Não entra', revisar: 'Revisar' };
+const REG: Record<string, string> = { nao_informado: 'Não informado', cumulativo: 'Cumulativo', nao_cumulativo: 'Não cumulativo', misto: 'Misto' };
+const CRIT: Record<string, string> = { nao_informado: 'Não informado (PEPS)', custo_medio: 'Custo médio', peps: 'PEPS' };
+
+export async function memoriaDeCalculo(db: DatabaseSync, calculoId: number): Promise<{ nome: string; bytes: Uint8Array }> {
+  const c = db.prepare('SELECT c.*, e.razao_social FROM estoque_calculo c LEFT JOIN empresa e ON e.cnpj = c.empresa_cnpj WHERE c.id = ?').get(calculoId) as Record<string, string | number | null> | undefined;
+  if (!c) throw new Error(\`cálculo \${calculoId} não encontrado\`);
+  const itens = db.prepare('SELECT * FROM estoque_item WHERE calculo_id = ? ORDER BY linha').all(calculoId) as Record<string, string | number | null>[];
+  const n = (v: unknown): number => Number(v ?? 0);
+  const livro = new ExcelJS.Workbook();
+  const moeda = '#,##0.00';
+
+  const r = livro.addWorksheet('Resumo');
+  r.columns = [{ width: 46 }, { width: 60 }];
+  const linhas: [string, string | number][] = [
+    ['Crédito presumido de CBS sobre o estoque', 'LC 214/2025, arts. 381 a 383; Decreto 12.955/2026, arts. 605 a 613'],
+    ['Situação', 'REGRA PROVISÓRIA — conferir antes de usar o crédito'],
+    ['Empresa', \`\${c.razao_social ?? ''} — \${c.empresa_cnpj}\`],
+    ['Data do inventário', String(c.data_inv).split('-').reverse().join('/')],
+    ['Fonte do inventário', c.fonte === 'sped' ? \`SPED (Bloco H) — \${c.arquivo_nome ?? ''}\` : \`Planilha — \${c.arquivo_nome ?? ''}\`],
+    ['Regime de PIS/Cofins em 2026', REG[String(c.regime_pis_cofins)] ?? String(c.regime_pis_cofins)],
+    ['Critério de custo (IRPJ)', CRIT[String(c.criterio_custo)] ?? String(c.criterio_custo)],
+    ...(c.percentual_misto ? [['Percentual sem crédito em 2026 (misto)', \`\${c.percentual_misto}% — fonte: \${c.fonte_percentual ?? ''}\`] as [string, string]] : []),
+    ['Valor total do inventário', n(c.total_inventario)],
+    ['Base dos itens nacionais', n(c.base_nacional)],
+    ['Crédito dos itens nacionais (9,25%)', n(c.credito_nacional)],
+    ['Crédito dos itens importados (PIS/COFINS-Importação)', n(c.credito_importado)],
+    ['Crédito total', n(c.credito_total)],
+    ['Itens: entram / revisar / não entram', \`\${c.itens_entra} / \${c.itens_revisar} / \${c.itens_nao_entra}\`],
+    ['Apropriação', c.apropriado_em ? \`\${c.apropriado_em} — 12 parcelas a partir do mês seguinte (por \${c.apropriado_por})\` : 'não apropriado'],
+    ['Calculado em / por', \`\${String(c.calculado_em).slice(0, 19).replace('T', ' ')} — \${c.calculado_por}\`],
+  ];
+  for (const [k, v] of linhas) { const row = r.addRow([k, v]); if (typeof v === 'number') row.getCell(2).numFmt = moeda; }
+  r.getRow(1).font = { bold: true };
+  for (const a of JSON.parse(String(c.avisos_json ?? '[]')) as string[]) r.addRow(['Aviso', a]);
+
+  const it = livro.addWorksheet('Itens');
+  it.columns = [
+    { header: 'Linha', width: 8 }, { header: 'Código', width: 14 }, { header: 'Descrição', width: 36 }, { header: 'NCM', width: 11 }, { header: 'Tipo do item', width: 22 },
+    { header: 'Unid.', width: 7 }, { header: 'Quantidade', width: 12 }, { header: 'Valor (IRPJ)', width: 14 }, { header: 'Origem', width: 11 }, { header: 'Situação', width: 11 },
+    { header: 'Hipótese', width: 9 }, { header: 'Base do crédito', width: 14 }, { header: 'Crédito', width: 13 }, { header: 'Decisão manual', width: 9 }, { header: 'Motivo', width: 60 }, { header: 'Base legal', width: 50 },
+  ];
+  it.getRow(1).font = { bold: true };
+  for (const i of itens) {
+    const row = it.addRow([i.linha, i.cod_item, i.descricao, i.ncm, i.tipo_item ? \`\${i.tipo_item} \${TIPO_ITEM[String(i.tipo_item)] ?? ''}\` : '', i.unid, n(i.qtd), n(i.valor), i.origem ?? '', SIT[String(i.situacao)],
+      i.hipotese ?? '', n(i.base_credito), n(i.credito), i.decisao_manual ? 'sim' : '', i.motivo, i.base_legal]);
+    for (const k of [8, 12, 13]) row.getCell(k).numFmt = moeda;
+  }
+  it.autoFilter = { from: 'A1', to: 'P1' };
+  it.views = [{ state: 'frozen', ySplit: 1 }];
+
+  const cp = livro.addWorksheet('Notas de compra');
+  cp.columns = [{ header: 'Código do item', width: 14 }, { header: 'Chave da NF-e', width: 47 }, { header: 'Item', width: 6 }, { header: 'Data', width: 11 }, { header: 'Quantidade', width: 12 },
+    { header: 'CFOP', width: 7 }, { header: 'CST PIS', width: 8 }, { header: 'CST de onde', width: 12 }, { header: 'PIS+COFINS (importação)', width: 14 }];
+  cp.getRow(1).font = { bold: true };
+  for (const i of itens) {
+    for (const x of JSON.parse(String(i.compras_json)) as Compra[]) {
+      cp.addRow([i.cod_item, x.chave ?? '', x.nItem ?? '', x.data, n(x.qtd), x.cfop ?? '', x.cst ?? '', x.fonteCst === 'nota' ? 'XML fornecedor' : x.fonteCst === 'sped' ? 'SPED (entrada)' : '', x.pisCofins ? n(x.pisCofins) : '']);
+    }
+  }
+  return { nome: \`Credito-estoque-\${c.empresa_cnpj}-calculo-\${calculoId}.xlsx\`, bytes: new Uint8Array(await livro.xlsx.writeBuffer()) };
+}
 `,"../../packages/nucleo/src/importacao/ajustes-csv.ts":`import type { DatabaseSync } from 'node:sqlite';\r
 import { adicionarAjuste, type NovoAjuste } from '../apuracao/executar.ts';\r
 import { soAlfanumericos } from '../dados/empresas.ts';\r
@@ -6463,227 +7123,234 @@ export function decimalDoCsv(v: string): string | null {\r
   else return null;\r
   return n;\r
 }\r
-`,"../../packages/nucleo/src/importacao/duimp.ts":`import { createHash } from 'node:crypto';
-import { readdirSync, readFileSync, statSync } from 'node:fs';
-import { join, relative } from 'node:path';
-import type { DatabaseSync } from 'node:sqlite';
-import { getDocument, GlobalWorkerOptions } from 'pdfjs-dist/legacy/build/pdf.mjs';
-
-/** Início do motivo de quando o PDF não traz nem o número da DUIMP nem o da DI: não é extrato (usado para não relê-lo, ver importarDuimps). */
-const NAO_E_EXTRATO = 'não encontrei o número da DUIMP';
-
-// Dentro de um processo do Electron (utilityProcess) o pdfjs não se reconhece como Node e exige o caminho do "worker"; sem isso toda leitura
-// falha com 'No "GlobalWorkerOptions.workerSrc" specified'. Em Node puro o valor também é aceito (o pdfjs carrega o worker no mesmo processo).
-if (!GlobalWorkerOptions.workerSrc) GlobalWorkerOptions.workerSrc = import.meta.resolve('pdfjs-dist/legacy/build/pdf.worker.mjs');
-
-// Leitura dos extratos de DUIMP e de DI (PDF). O objetivo é conferir a base do IBS/CBS na importação (LC 214, art. 69).
-// A leitura é feita por texto: se um dado obrigatório não for encontrado, o arquivo é recusado — nunca preenchido por suposição.
-
-export interface DuimpDados {
-  numero: string; // sem pontuação
-  tipo: 'DUIMP' | 'DI';
-  importadorCnpj: string | null;
-  valorAduaneiro: string;
-  ii: string;
-  /** null = a declaração não informa a taxa Siscomex (a conferência fica como ALERTA). */
-  siscomex: string | null;
-  /** AFRMM pago; null = não consta (ex.: transporte terrestre). */
-  afrmm: string | null;
-  /** Só DUIMP: quantidade de itens e, por item, o valor de "Outros tributos/direitos até liberação" (CBS). */
-  nItens: number | null;
-  outrosPorItem: string[] | null;
-  /** true = o histórico da DUIMP registra "Pagamento dos tributos federais realizado"; ausente/null = não consta. */
-  pagamentoTributos?: boolean | null;
-}
-
-const MOEDA = String.raw\`([\\d.]+,\\d{2})\`;
-const brl = (s: string): string => s.replace(/\\./g, '').replace(',', '.');
-const pega = (t: string, re: RegExp): string | null => re.exec(t)?.[1] ?? null;
-
-/** Texto do PDF inteiro (páginas unidas por quebra de linha). */
-export async function extrairTextoPdf(bytes: Uint8Array): Promise<string> {
-  return (await extrairPaginasPdf(bytes)).join('\\n');
-}
-
-/** Texto de cada página (itens unidos por espaço), para procurar a chave de acesso nas páginas de um PDF com várias notas. */
-export async function extrairTextoPorPagina(bytes: Uint8Array): Promise<string[]> {
-  const doc = await getDocument({ data: bytes, useSystemFonts: true, verbosity: 0 }).promise;
-  try {
-    const out: string[] = [];
-    for (let i = 1; i <= doc.numPages; i++) {
-      const tc = await (await doc.getPage(i)).getTextContent();
-      out.push(tc.items.map((it) => ('str' in it ? it.str : '')).join(' '));
-    }
-    return out;
-  } finally {
-    await doc.destroy();
-  }
-}
-
-/** Texto de cada página do PDF, na ordem. */
-export async function extrairPaginasPdf(bytes: Uint8Array): Promise<string[]> {
-  const doc = await getDocument({ data: bytes, useSystemFonts: true, verbosity: 0 }).promise;
-  const paginas: string[] = [];
-  for (let i = 1; i <= doc.numPages; i++) {
-    const tc = await (await doc.getPage(i)).getTextContent();
-    const linhas: string[] = [];
-    let linha = '';
-    let y: number | null = null;
-    for (const it of tc.items) {
-      if (!('str' in it)) continue;
-      const yi = Math.round(it.transform[5] as number);
-      if (y !== null && Math.abs(yi - y) > 2) { linhas.push(linha); linha = ''; }
-      linha += (linha && !linha.endsWith(' ') && !it.str.startsWith(' ') ? ' ' : '') + it.str;
-      y = yi;
-    }
-    linhas.push(linha);
-    paginas.push(linhas.join('\\n'));
-  }
-  return paginas;
-}
-
-/** Interpreta o texto de um extrato de DUIMP ou de DI. Lança erro explicando o que faltou. */
-export function lerTextoDuimp(t: string): DuimpDados {
-  const duimp = pega(t, /Extrato da Duimp (\\d{2}BR\\d{10}-\\d)/i);
-  const di = pega(t, /Declaração:\\s*(\\d{2}\\/\\d{7}-\\d)/);
-  if (!duimp && !di) throw new Error(\`\${NAO_E_EXTRATO} ("Extrato da Duimp …") nem da DI ("Declaração: …")\`);
-  const tipo = duimp ? 'DUIMP' : 'DI';
-  const numero = (duimp ?? di as string).replace(/[^0-9A-Za-z]/g, '');
-
-  const va = pega(t, new RegExp(String.raw\`VALOR ADUANEIRO EM REAIS\\.*:\\s*(?:R\\s*\\$\\s*)?\${MOEDA}\`));
-  if (!va) throw new Error('não encontrei o "VALOR ADUANEIRO EM REAIS"');
-  // Alguns extratos escrevem "II.....: 0,00" e outros "II.....: R $ 0,00".
-  const ii = pega(t, new RegExp(String.raw\`\\nII\\.*:\\s*(?:R\\s*\\$\\s*)?\${MOEDA}\`));
-  if (!ii) throw new Error('não encontrei o valor do II');
-  const sisc = pega(t, new RegExp(String.raw\`TAXA SISCOMEX\\.*:\\s*(?:R\\s*\\$\\s*)?\${MOEDA}\`));
-  const afrmm = pega(t, new RegExp(String.raw\`VALOR AFRMM PAGO\\s*:\\s*R\\s*\\$\\s*\${MOEDA}\`));
-  const cnpj = pega(t, /CNPJ do importador:\\s*\\n?\\s*([\\d./-]+)/) ?? pega(t, /Importador\\s*\\nCNPJ:\\s*([\\d./-]+)/);
-
-  let nItens: number | null = null;
-  let outros: string[] | null = null;
-  if (tipo === 'DUIMP') {
-    const partes = t.split(/Extrato da Duimp \\d{2}BR\\d{10}-\\d \\/ Versão \\d+ : Item (\\d{5})/).slice(1);
-    const lista: string[] = [];
-    for (let i = 0; i < partes.length; i += 2) {
-      const bloco = partes[i + 1] ?? '';
-      const cbs = pega(bloco, /CBS \\/[^\\n]*\\n\\s*Outros tributos\\/\\s*direitos até liberação \\(R \\$\\):\\s*\\n?\\s*([\\d.]+(?:,\\d+)?)/);
-      lista.push(cbs ? cbs.replace(',', '.') : '0');
-    }
-    if (lista.length > 0) { nItens = lista.length; outros = lista; }
-  }
-  return {
-    numero, tipo, importadorCnpj: cnpj ? cnpj.replace(/\\D/g, '') : null, valorAduaneiro: brl(va), ii: brl(ii),
-    siscomex: sisc ? brl(sisc) : null, afrmm: afrmm ? brl(afrmm) : null, nItens, outrosPorItem: outros,
-    pagamentoTributos: /Pagamento dos tributos federais\\s*realizado/i.test(t) ? true : null,
-  };
-}
-
-export interface RelatorioDuimp {
-  lidos: number;
-  importados: number;
-  atualizados: number;
-  duplicados: number;
-  rejeitados: { arquivo: string; motivo: string }[];
-  /** DI/DUIMP citadas pelas notas importadas que ainda não têm extrato. */
-  semExtrato: string[];
-}
-
-function listarPdf(raiz: string): string[] {
-  const out: string[] = [];
-  const visitar = (p: string): void => {
-    for (const nome of readdirSync(p)) {
-      const c = join(p, nome);
-      if (statSync(c).isDirectory()) visitar(c);
-      else if (nome.toLowerCase().endsWith('.pdf')) out.push(c);
-    }
-  };
-  if (statSync(raiz).isDirectory()) visitar(raiz);
-  else out.push(raiz);
-  return out.sort();
-}
-
-/** \`ignorar\`: caminhos de PDFs que já se sabe serem de notas (DANFE etc.), para não tentar lê-los como extrato de DUIMP. */
-export async function importarDuimps(db: DatabaseSync, pasta: string, ignorar?: Set<string>): Promise<RelatorioDuimp> {
-  const lidos: { nome: string; bytes: Uint8Array }[] = [];
-  const falhas: { arquivo: string; motivo: string }[] = [];
-  // PDF que já se sabe não ser extrato (marcado no índice pdf_nota, migração 11) e não mudou: não é relido; volta no relatório com o mesmo motivo.
-  const marca = db.prepare('SELECT tamanho, mtime_ms, motivo_sem_extrato m FROM pdf_nota WHERE caminho = ?');
-  const conhecidos: { arquivo: string; motivo: string }[] = [];
-  const caminhoDe = new Map<string, string>();
-  for (const f of listarPdf(pasta)) {
-    if (ignorar?.has(f)) continue;
-    const nome = relative(pasta, f) || f;
-    const m = marca.get(f) as { tamanho: number; mtime_ms: number; m: string | null } | undefined;
-    if (m?.m) {
-      try { const s = statSync(f); if (s.size === m.tamanho && Math.round(s.mtimeMs) === m.mtime_ms) { conhecidos.push({ arquivo: nome, motivo: m.m }); continue; } } catch { /* segue e lê */ }
-    }
-    caminhoDe.set(nome, f);
-    try { lidos.push({ nome, bytes: readFileSync(f) }); } catch (e) { falhas.push({ arquivo: nome, motivo: \`não foi possível ler o arquivo: \${(e as Error).message}\` }); }
-  }
-  const rel = await importarDuimpsEmMemoria(db, lidos);
-  // Marca no índice os PDFs que não são extrato (nem o número da DUIMP/DI aparece), para a próxima leitura não precisar abri-los.
-  const marcar = db.prepare('UPDATE pdf_nota SET motivo_sem_extrato = ? WHERE caminho = ?');
-  for (const r of rel.rejeitados) if (r.motivo.startsWith(NAO_E_EXTRATO)) { const c = caminhoDe.get(r.arquivo); if (c) marcar.run(r.motivo, c); }
-  rel.lidos += falhas.length + conhecidos.length;
-  rel.rejeitados.unshift(...falhas, ...conhecidos);
-  return rel;
-}
-
-const leituras = new Map<string, { dados?: DuimpDados; erro?: string }>();
-const LIMITE_LEITURAS = 5_000;
-
-/** Importa extratos de DUIMP/DI já em memória (pasta ou upload pelo navegador). */
-export async function importarDuimpsEmMemoria(db: DatabaseSync, arquivos: { nome: string; bytes: Uint8Array }[]): Promise<RelatorioDuimp> {
-  const rel: RelatorioDuimp = { lidos: arquivos.length, importados: 0, atualizados: 0, duplicados: 0, rejeitados: [], semExtrato: [] };
-  const agora = new Date().toISOString();
-  for (const { nome, bytes } of arquivos) {
-    try {
-      const sha = createHash('sha256').update(bytes).digest('hex');
-      // Extrato com o mesmo conteúdo já importado: nada a ler (evita reler o PDF inteiro a cada abertura do programa).
-      if (db.prepare('SELECT 1 FROM duimp WHERE sha256 = ? LIMIT 1').get(sha)) { rel.duplicados++; continue; }
-      // Ler o texto de um PDF é a parte lenta; o resultado por hash do arquivo fica na memória (a pré-validação e a gravação leem a mesma pasta).
-      let lido = leituras.get(sha);
-      if (!lido) {
-        try { lido = { dados: lerTextoDuimp(await extrairTextoPdf(new Uint8Array(bytes))) }; } catch (e) { lido = { erro: (e as Error).message }; }
-        if (leituras.size > LIMITE_LEITURAS) leituras.clear();
-        leituras.set(sha, lido);
-      }
-      if (!lido.dados) throw new Error(lido.erro);
-      const dados = lido.dados;
-      const atual = db.prepare('SELECT sha256 FROM duimp WHERE numero = ?').get(dados.numero) as { sha256: string } | undefined;
-      if (atual && atual.sha256 === sha) { rel.duplicados++; continue; }
-      if (atual) {
-        db.prepare('UPDATE duimp SET tipo=?, importador_cnpj=?, arquivo_origem=?, sha256=?, importado_em=?, dados_json=? WHERE numero=?')
-          .run(dados.tipo, dados.importadorCnpj, nome, sha, agora, JSON.stringify(dados), dados.numero);
-        rel.atualizados++;
-      } else {
-        db.prepare('INSERT INTO duimp (numero, tipo, importador_cnpj, arquivo_origem, sha256, importado_em, dados_json) VALUES (?,?,?,?,?,?,?)')
-          .run(dados.numero, dados.tipo, dados.importadorCnpj, nome, sha, agora, JSON.stringify(dados));
-        rel.importados++;
-      }
-    } catch (e) {
-      rel.rejeitados.push({ arquivo: nome, motivo: (e as Error).message });
-    }
-  }
-  rel.semExtrato = (db
-    .prepare('SELECT DISTINCT n_di FROM item WHERE n_di IS NOT NULL AND n_di NOT IN (SELECT numero FROM duimp) ORDER BY n_di')
-    .all() as { n_di: string }[]).map((r) => r.n_di);
-  return rel;
-}
-
-/**
- * DI/DUIMP citadas em notas de importação ativas (CFOP 3.xxx) que ainda não têm extrato. Com \`periodos\`, só as das notas dessas empresas e
- * competências (01/12/2026: o Painel mostra só a empresa e o mês escolhidos; a importação, só os períodos das notas lidas). Sem filtro, o banco todo.
- */
-export function duimpsSemExtrato(db: DatabaseSync, periodos?: { empresa: string; competencia: string }[]): string[] {
-  if (periodos && !periodos.length) return [];
-  const filtro = periodos ? \` AND (\${periodos.map(() => '(d.empresa_cnpj = ? AND d.competencia = ?)').join(' OR ')})\` : '';
-  const args = periodos ? periodos.flatMap((p) => [p.empresa, p.competencia]) : [];
-  return (db.prepare(\`SELECT DISTINCT i.n_di FROM item i JOIN documento d ON d.id = i.documento_id
-     WHERE i.n_di IS NOT NULL AND substr(i.cfop, 1, 1) = '3' AND d.situacao = 'ativo' AND i.n_di NOT IN (SELECT numero FROM duimp)\${filtro} ORDER BY i.n_di\`).all(...args) as { n_di: string }[]).map((r) => r.n_di);
-}
+`,"../../packages/nucleo/src/importacao/duimp.ts":`import { createHash } from 'node:crypto';\r
+import { readdirSync, readFileSync, statSync } from 'node:fs';\r
+import { join, relative } from 'node:path';\r
+import type { DatabaseSync } from 'node:sqlite';\r
+import { getDocument, GlobalWorkerOptions } from 'pdfjs-dist/legacy/build/pdf.mjs';\r
+\r
+/** Início do motivo de quando o PDF não traz nem o número da DUIMP nem o da DI: não é extrato (usado para não relê-lo, ver importarDuimps). */\r
+const NAO_E_EXTRATO = 'não encontrei o número da DUIMP';\r
+\r
+// Dentro de um processo do Electron (utilityProcess) o pdfjs não se reconhece como Node e exige o caminho do "worker"; sem isso toda leitura\r
+// falha com 'No "GlobalWorkerOptions.workerSrc" specified'. Em Node puro o valor também é aceito (o pdfjs carrega o worker no mesmo processo).\r
+if (!GlobalWorkerOptions.workerSrc) GlobalWorkerOptions.workerSrc = import.meta.resolve('pdfjs-dist/legacy/build/pdf.worker.mjs');\r
+\r
+// Leitura dos extratos de DUIMP e de DI (PDF). O objetivo é conferir a base do IBS/CBS na importação (LC 214, art. 69).\r
+// A leitura é feita por texto: se um dado obrigatório não for encontrado, o arquivo é recusado — nunca preenchido por suposição.\r
+\r
+export interface DuimpDados {\r
+  numero: string; // sem pontuação\r
+  tipo: 'DUIMP' | 'DI';\r
+  importadorCnpj: string | null;\r
+  valorAduaneiro: string;\r
+  ii: string;\r
+  /** null = a declaração não informa a taxa Siscomex (a conferência fica como ALERTA). */\r
+  siscomex: string | null;\r
+  /** AFRMM pago; null = não consta (ex.: transporte terrestre). */\r
+  afrmm: string | null;\r
+  /** Só DUIMP: quantidade de itens e, por item, o valor de "Outros tributos/direitos até liberação" (CBS). */\r
+  nItens: number | null;\r
+  outrosPorItem: string[] | null;\r
+  /** PIS-Importação e COFINS-Importação da declaração (crédito presumido sobre o estoque, LC 214, art. 381, § 3º, II); null = não consta no extrato. */\r
+  pisImportacao?: string | null;\r
+  cofinsImportacao?: string | null;\r
+  /** true = o histórico da DUIMP registra "Pagamento dos tributos federais realizado"; ausente/null = não consta. */\r
+  pagamentoTributos?: boolean | null;\r
+}\r
+\r
+const MOEDA = String.raw\`([\\d.]+,\\d{2})\`;\r
+const brl = (s: string): string => s.replace(/\\./g, '').replace(',', '.');\r
+const pega = (t: string, re: RegExp): string | null => re.exec(t)?.[1] ?? null;\r
+\r
+/** Texto do PDF inteiro (páginas unidas por quebra de linha). */\r
+export async function extrairTextoPdf(bytes: Uint8Array): Promise<string> {\r
+  return (await extrairPaginasPdf(bytes)).join('\\n');\r
+}\r
+\r
+/** Texto de cada página (itens unidos por espaço), para procurar a chave de acesso nas páginas de um PDF com várias notas. */\r
+export async function extrairTextoPorPagina(bytes: Uint8Array): Promise<string[]> {\r
+  const doc = await getDocument({ data: bytes, useSystemFonts: true, verbosity: 0 }).promise;\r
+  try {\r
+    const out: string[] = [];\r
+    for (let i = 1; i <= doc.numPages; i++) {\r
+      const tc = await (await doc.getPage(i)).getTextContent();\r
+      out.push(tc.items.map((it) => ('str' in it ? it.str : '')).join(' '));\r
+    }\r
+    return out;\r
+  } finally {\r
+    await doc.destroy();\r
+  }\r
+}\r
+\r
+/** Texto de cada página do PDF, na ordem. */\r
+export async function extrairPaginasPdf(bytes: Uint8Array): Promise<string[]> {\r
+  const doc = await getDocument({ data: bytes, useSystemFonts: true, verbosity: 0 }).promise;\r
+  const paginas: string[] = [];\r
+  for (let i = 1; i <= doc.numPages; i++) {\r
+    const tc = await (await doc.getPage(i)).getTextContent();\r
+    const linhas: string[] = [];\r
+    let linha = '';\r
+    let y: number | null = null;\r
+    for (const it of tc.items) {\r
+      if (!('str' in it)) continue;\r
+      const yi = Math.round(it.transform[5] as number);\r
+      if (y !== null && Math.abs(yi - y) > 2) { linhas.push(linha); linha = ''; }\r
+      linha += (linha && !linha.endsWith(' ') && !it.str.startsWith(' ') ? ' ' : '') + it.str;\r
+      y = yi;\r
+    }\r
+    linhas.push(linha);\r
+    paginas.push(linhas.join('\\n'));\r
+  }\r
+  return paginas;\r
+}\r
+\r
+/** Interpreta o texto de um extrato de DUIMP ou de DI. Lança erro explicando o que faltou. */\r
+export function lerTextoDuimp(t: string): DuimpDados {\r
+  const duimp = pega(t, /Extrato da Duimp (\\d{2}BR\\d{10}-\\d)/i);\r
+  const di = pega(t, /Declaração:\\s*(\\d{2}\\/\\d{7}-\\d)/);\r
+  if (!duimp && !di) throw new Error(\`\${NAO_E_EXTRATO} ("Extrato da Duimp …") nem da DI ("Declaração: …")\`);\r
+  const tipo = duimp ? 'DUIMP' : 'DI';\r
+  const numero = (duimp ?? di as string).replace(/[^0-9A-Za-z]/g, '');\r
+\r
+  const va = pega(t, new RegExp(String.raw\`VALOR ADUANEIRO EM REAIS\\.*:\\s*(?:R\\s*\\$\\s*)?\${MOEDA}\`));\r
+  if (!va) throw new Error('não encontrei o "VALOR ADUANEIRO EM REAIS"');\r
+  // Alguns extratos escrevem "II.....: 0,00" e outros "II.....: R $ 0,00".\r
+  const ii = pega(t, new RegExp(String.raw\`\\nII\\.*:\\s*(?:R\\s*\\$\\s*)?\${MOEDA}\`));\r
+  if (!ii) throw new Error('não encontrei o valor do II');\r
+  const sisc = pega(t, new RegExp(String.raw\`TAXA SISCOMEX\\.*:\\s*(?:R\\s*\\$\\s*)?\${MOEDA}\`));\r
+  const afrmm = pega(t, new RegExp(String.raw\`VALOR AFRMM PAGO\\s*:\\s*R\\s*\\$\\s*\${MOEDA}\`));\r
+  // Rótulos aceitos: "PIS.....:", "PIS/PASEP.....:", "PIS-PASEP-IMPORTAÇÃO.....:" e o mesmo para a COFINS. Ausente = null (nunca suposto).\r
+  const pisImp = pega(t, new RegExp(String.raw\`\\n\\s*PIS(?:[-/ ]?PASEP)?(?:[- ]IMPORTA[ÇC][ÃA]O)?\\.*:\\s*(?:R\\s*\\$\\s*)?\${MOEDA}\`, 'i'));\r
+  const cofImp = pega(t, new RegExp(String.raw\`\\n\\s*COFINS(?:[- ]IMPORTA[ÇC][ÃA]O)?\\.*:\\s*(?:R\\s*\\$\\s*)?\${MOEDA}\`, 'i'));\r
+  const cnpj = pega(t, /CNPJ do importador:\\s*\\n?\\s*([\\d./-]+)/) ?? pega(t, /Importador\\s*\\nCNPJ:\\s*([\\d./-]+)/);\r
+\r
+  let nItens: number | null = null;\r
+  let outros: string[] | null = null;\r
+  if (tipo === 'DUIMP') {\r
+    const partes = t.split(/Extrato da Duimp \\d{2}BR\\d{10}-\\d \\/ Versão \\d+ : Item (\\d{5})/).slice(1);\r
+    const lista: string[] = [];\r
+    for (let i = 0; i < partes.length; i += 2) {\r
+      const bloco = partes[i + 1] ?? '';\r
+      const cbs = pega(bloco, /CBS \\/[^\\n]*\\n\\s*Outros tributos\\/\\s*direitos até liberação \\(R \\$\\):\\s*\\n?\\s*([\\d.]+(?:,\\d+)?)/);\r
+      lista.push(cbs ? cbs.replace(',', '.') : '0');\r
+    }\r
+    if (lista.length > 0) { nItens = lista.length; outros = lista; }\r
+  }\r
+  return {\r
+    numero, tipo, importadorCnpj: cnpj ? cnpj.replace(/\\D/g, '') : null, valorAduaneiro: brl(va), ii: brl(ii),\r
+    siscomex: sisc ? brl(sisc) : null, afrmm: afrmm ? brl(afrmm) : null, nItens, outrosPorItem: outros,\r
+    pisImportacao: pisImp ? brl(pisImp) : null, cofinsImportacao: cofImp ? brl(cofImp) : null,\r
+    pagamentoTributos: /Pagamento dos tributos federais\\s*realizado/i.test(t) ? true : null,\r
+  };\r
+}\r
+\r
+export interface RelatorioDuimp {\r
+  lidos: number;\r
+  importados: number;\r
+  atualizados: number;\r
+  duplicados: number;\r
+  rejeitados: { arquivo: string; motivo: string }[];\r
+  /** DI/DUIMP citadas pelas notas importadas que ainda não têm extrato. */\r
+  semExtrato: string[];\r
+}\r
+\r
+function listarPdf(raiz: string): string[] {\r
+  const out: string[] = [];\r
+  const visitar = (p: string): void => {\r
+    for (const nome of readdirSync(p)) {\r
+      const c = join(p, nome);\r
+      if (statSync(c).isDirectory()) visitar(c);\r
+      else if (nome.toLowerCase().endsWith('.pdf')) out.push(c);\r
+    }\r
+  };\r
+  if (statSync(raiz).isDirectory()) visitar(raiz);\r
+  else out.push(raiz);\r
+  return out.sort();\r
+}\r
+\r
+/** \`ignorar\`: caminhos de PDFs que já se sabe serem de notas (DANFE etc.), para não tentar lê-los como extrato de DUIMP. */\r
+export async function importarDuimps(db: DatabaseSync, pasta: string, ignorar?: Set<string>): Promise<RelatorioDuimp> {\r
+  const lidos: { nome: string; bytes: Uint8Array }[] = [];\r
+  const falhas: { arquivo: string; motivo: string }[] = [];\r
+  // PDF que já se sabe não ser extrato (marcado no índice pdf_nota, migração 11) e não mudou: não é relido; volta no relatório com o mesmo motivo.\r
+  const marca = db.prepare('SELECT tamanho, mtime_ms, motivo_sem_extrato m FROM pdf_nota WHERE caminho = ?');\r
+  const conhecidos: { arquivo: string; motivo: string }[] = [];\r
+  const caminhoDe = new Map<string, string>();\r
+  for (const f of listarPdf(pasta)) {\r
+    if (ignorar?.has(f)) continue;\r
+    const nome = relative(pasta, f) || f;\r
+    const m = marca.get(f) as { tamanho: number; mtime_ms: number; m: string | null } | undefined;\r
+    if (m?.m) {\r
+      try { const s = statSync(f); if (s.size === m.tamanho && Math.round(s.mtimeMs) === m.mtime_ms) { conhecidos.push({ arquivo: nome, motivo: m.m }); continue; } } catch { /* segue e lê */ }\r
+    }\r
+    caminhoDe.set(nome, f);\r
+    try { lidos.push({ nome, bytes: readFileSync(f) }); } catch (e) { falhas.push({ arquivo: nome, motivo: \`não foi possível ler o arquivo: \${(e as Error).message}\` }); }\r
+  }\r
+  const rel = await importarDuimpsEmMemoria(db, lidos);\r
+  // Marca no índice os PDFs que não são extrato (nem o número da DUIMP/DI aparece), para a próxima leitura não precisar abri-los.\r
+  const marcar = db.prepare('UPDATE pdf_nota SET motivo_sem_extrato = ? WHERE caminho = ?');\r
+  for (const r of rel.rejeitados) if (r.motivo.startsWith(NAO_E_EXTRATO)) { const c = caminhoDe.get(r.arquivo); if (c) marcar.run(r.motivo, c); }\r
+  rel.lidos += falhas.length + conhecidos.length;\r
+  rel.rejeitados.unshift(...falhas, ...conhecidos);\r
+  return rel;\r
+}\r
+\r
+const leituras = new Map<string, { dados?: DuimpDados; erro?: string }>();\r
+const LIMITE_LEITURAS = 5_000;\r
+\r
+/** Importa extratos de DUIMP/DI já em memória (pasta ou upload pelo navegador). */\r
+export async function importarDuimpsEmMemoria(db: DatabaseSync, arquivos: { nome: string; bytes: Uint8Array }[]): Promise<RelatorioDuimp> {\r
+  const rel: RelatorioDuimp = { lidos: arquivos.length, importados: 0, atualizados: 0, duplicados: 0, rejeitados: [], semExtrato: [] };\r
+  const agora = new Date().toISOString();\r
+  for (const { nome, bytes } of arquivos) {\r
+    try {\r
+      const sha = createHash('sha256').update(bytes).digest('hex');\r
+      // Extrato com o mesmo conteúdo já importado: nada a ler (evita reler o PDF inteiro a cada abertura do programa).\r
+      if (db.prepare('SELECT 1 FROM duimp WHERE sha256 = ? LIMIT 1').get(sha)) { rel.duplicados++; continue; }\r
+      // Ler o texto de um PDF é a parte lenta; o resultado por hash do arquivo fica na memória (a pré-validação e a gravação leem a mesma pasta).\r
+      let lido = leituras.get(sha);\r
+      if (!lido) {\r
+        try { lido = { dados: lerTextoDuimp(await extrairTextoPdf(new Uint8Array(bytes))) }; } catch (e) { lido = { erro: (e as Error).message }; }\r
+        if (leituras.size > LIMITE_LEITURAS) leituras.clear();\r
+        leituras.set(sha, lido);\r
+      }\r
+      if (!lido.dados) throw new Error(lido.erro);\r
+      const dados = lido.dados;\r
+      const atual = db.prepare('SELECT sha256 FROM duimp WHERE numero = ?').get(dados.numero) as { sha256: string } | undefined;\r
+      if (atual && atual.sha256 === sha) { rel.duplicados++; continue; }\r
+      if (atual) {\r
+        db.prepare('UPDATE duimp SET tipo=?, importador_cnpj=?, arquivo_origem=?, sha256=?, importado_em=?, dados_json=? WHERE numero=?')\r
+          .run(dados.tipo, dados.importadorCnpj, nome, sha, agora, JSON.stringify(dados), dados.numero);\r
+        rel.atualizados++;\r
+      } else {\r
+        db.prepare('INSERT INTO duimp (numero, tipo, importador_cnpj, arquivo_origem, sha256, importado_em, dados_json) VALUES (?,?,?,?,?,?,?)')\r
+          .run(dados.numero, dados.tipo, dados.importadorCnpj, nome, sha, agora, JSON.stringify(dados));\r
+        rel.importados++;\r
+      }\r
+    } catch (e) {\r
+      rel.rejeitados.push({ arquivo: nome, motivo: (e as Error).message });\r
+    }\r
+  }\r
+  rel.semExtrato = (db\r
+    .prepare('SELECT DISTINCT n_di FROM item WHERE n_di IS NOT NULL AND n_di NOT IN (SELECT numero FROM duimp) ORDER BY n_di')\r
+    .all() as { n_di: string }[]).map((r) => r.n_di);\r
+  return rel;\r
+}\r
+\r
+/**\r
+ * DI/DUIMP citadas em notas de importação ativas (CFOP 3.xxx) que ainda não têm extrato. Com \`periodos\`, só as das notas dessas empresas e\r
+ * competências (01/12/2026: o Painel mostra só a empresa e o mês escolhidos; a importação, só os períodos das notas lidas). Sem filtro, o banco todo.\r
+ */\r
+export function duimpsSemExtrato(db: DatabaseSync, periodos?: { empresa: string; competencia: string }[]): string[] {\r
+  if (periodos && !periodos.length) return [];\r
+  const filtro = periodos ? \` AND (\${periodos.map(() => '(d.empresa_cnpj = ? AND d.competencia = ?)').join(' OR ')})\` : '';\r
+  const args = periodos ? periodos.flatMap((p) => [p.empresa, p.competencia]) : [];\r
+  return (db.prepare(\`SELECT DISTINCT i.n_di FROM item i JOIN documento d ON d.id = i.documento_id\r
+     WHERE i.n_di IS NOT NULL AND substr(i.cfop, 1, 1) = '3' AND d.situacao = 'ativo' AND i.n_di NOT IN (SELECT numero FROM duimp)\${filtro} ORDER BY i.n_di\`).all(...args) as { n_di: string }[]).map((r) => r.n_di);\r
+}\r
 `,"../../packages/nucleo/src/importacao/empresas-csv.ts":`import type { DatabaseSync } from 'node:sqlite';\r
-import { atualizarEmpresa, cadastrarEmpresa, cnpjValido, obterEmpresa, REGIMES, soAlfanumericos, type RegimeTributario } from '../dados/empresas.ts';\r
+import { atualizarEmpresa, cadastrarEmpresa, cnpjValido, obterEmpresa, REGIMES, REGIMES_PIS_COFINS, soAlfanumericos, type RegimePisCofins, type RegimeTributario } from '../dados/empresas.ts';\r
 import { transacao } from '../db/banco.ts';\r
 import { lerCsv, normalizarColuna } from './csv.ts';\r
 \r
@@ -6709,7 +7376,7 @@ export function importarEmpresasCsv(db: DatabaseSync, texto: string, opcoes: { p
   const tabela = lerCsv(texto);\r
   const colunas = tabela.cabecalho.map(normalizarColuna);\r
   const faltam = COLUNAS_EMPRESAS.filter((c) => !colunas.includes(c));\r
-  if (faltam.length) throw new Error(\`faltam colunas no CSV: \${faltam.map((c) => (c === 'razaosocial' ? 'razao_social' : c)).join(', ')}. Colunas esperadas: cnpj, razao_social (e, opcionalmente, nome_fantasia, regime, observacao).\`);\r
+  if (faltam.length) throw new Error(\`faltam colunas no CSV: \${faltam.map((c) => (c === 'razaosocial' ? 'razao_social' : c)).join(', ')}. Colunas esperadas: cnpj, razao_social (e, opcionalmente, nome_fantasia, regime, regime_pis_cofins_2026, observacao).\`);\r
   const idx = (n: string): number => colunas.indexOf(n);\r
   const rel: RelatorioEmpresasCsv = { linhasLidas: tabela.linhas.length, novas: 0, atualizadas: 0, semMudanca: 0, erros: [] };\r
   if (rel.linhasLidas === 0) throw new Error('o CSV não tem nenhuma linha de empresa');\r
@@ -6727,18 +7394,21 @@ export function importarEmpresasCsv(db: DatabaseSync, texto: string, opcoes: { p
         vistos.add(cnpj);\r
         const regime = c('regime') as RegimeTributario | '';\r
         if (regime && !REGIMES.includes(regime)) { rel.erros.push({ linha: l.numero, motivo: \`regime inválido: "\${regime}" (use \${REGIMES.join(', ')})\` }); continue; }\r
+        const pisCofins = c('regimepiscofins2026') as RegimePisCofins | '';\r
+        if (pisCofins && !REGIMES_PIS_COFINS.includes(pisCofins)) { rel.erros.push({ linha: l.numero, motivo: \`regime de PIS/Cofins 2026 inválido: "\${pisCofins}" (use \${REGIMES_PIS_COFINS.join(', ')})\` }); continue; }\r
         try {\r
           const atual = obterEmpresa(db, cnpj);\r
           if (!atual || atual.origemCadastro === 'importacao') {\r
             if (!c('razaosocial')) throw new Error('informe a razão social');\r
             const jaExistia = Boolean(atual);\r
-            cadastrarEmpresa(db, { cnpj, razaoSocial: c('razaosocial'), nomeFantasia: c('nomefantasia') || null, regime: regime || undefined, observacao: c('observacao') || null, ...quem });\r
+            cadastrarEmpresa(db, { cnpj, razaoSocial: c('razaosocial'), nomeFantasia: c('nomefantasia') || null, regime: regime || undefined, regimePisCofins2026: pisCofins || undefined, observacao: c('observacao') || null, ...quem });\r
             if (jaExistia) rel.atualizadas++; else rel.novas++;\r
           } else {\r
             const campos: Parameters<typeof atualizarEmpresa>[2] = {};\r
             if (c('razaosocial') && c('razaosocial') !== atual.razaoSocial) campos.razaoSocial = c('razaosocial');\r
             if (c('nomefantasia') && c('nomefantasia') !== (atual.nomeFantasia ?? '')) campos.nomeFantasia = c('nomefantasia');\r
             if (regime && regime !== atual.regime) campos.regime = regime;\r
+            if (pisCofins && pisCofins !== atual.regimePisCofins2026) campos.regimePisCofins2026 = pisCofins;\r
             if (c('observacao') && c('observacao') !== (atual.observacao ?? '')) campos.observacao = c('observacao');\r
             if (Object.keys(campos).length === 0) rel.semMudanca++;\r
             else { atualizarEmpresa(db, cnpj, campos, quem); rel.atualizadas++; }\r
@@ -7012,11 +7682,12 @@ export function gravarDocumento(db: DatabaseSync, p: DadosGravacao, substituirId
       db.prepare('DELETE FROM item WHERE documento_id = ?').run(id);\r
     }\r
     const ins = db.prepare(\r
-      'INSERT INTO item (documento_id, n_item, c_prod, x_prod, ncm, cfop, v_prod, cst, c_class_trib, v_bc, v_ibs, v_cbs, n_di) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?)',\r
+      'INSERT INTO item (documento_id, n_item, c_prod, x_prod, ncm, cfop, v_prod, cst, c_class_trib, v_bc, v_ibs, v_cbs, n_di, q_com, u_com, v_un_com, cst_pis, cst_cofins, v_pis, v_cofins) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)',\r
     );\r
     for (const it of doc.itens) {\r
       ins.run(id, it.nItem, it.cProd, it.xProd, it.ncm, it.cfop, it.vProd, it.ibscbs?.cst ?? null, it.ibscbs?.cClassTrib ?? null,\r
-        it.ibscbs?.vBC ?? null, it.ibscbs?.vIBS ?? null, it.ibscbs?.cbs?.valor ?? null, it.nDI);\r
+        it.ibscbs?.vBC ?? null, it.ibscbs?.vIBS ?? null, it.ibscbs?.cbs?.valor ?? null, it.nDI,\r
+        it.qCom ?? null, it.uCom ?? null, it.vUnCom ?? null, it.cstPis ?? null, it.cstCofins ?? null, it.vPIS ?? null, it.vCOFINS ?? null);\r
     }\r
   });\r
 }\r
@@ -14452,133 +15123,137 @@ export function versoesDoPeriodo(db: DatabaseSync, tipo: TipoSped, cnpj: string,
       { id: number; tipo: TipoSped; cnpj: string; competencia: string; retificadora: number; nome_arquivo: string; modificado_em: string | null; importado_em: string; documentos: number }[])\r
     .map((r) => ({ id: r.id, tipo: r.tipo, cnpj: r.cnpj, competencia: r.competencia, retificadora: r.retificadora === 1, nomeArquivo: r.nome_arquivo, modificadoEm: r.modificado_em, importadoEm: r.importado_em, documentos: r.documentos }));\r
 }\r
-`,"../../packages/nucleo/src/sped/leitor.ts":`// Leitor da EFD (SPED Fiscal ICMS/IPI e EFD Contribuições) — etapa S1 do docs/DIAGNOSTICO-MOTOR-AUDITORIA.md.
-//
-// Leiaute conferido campo a campo com os Guias Práticos (lidos de Desktop\\Eauditoria\\rotina\\guias, só leitura):
-//  - Guia Prático da EFD ICMS/IPI, versão 3.2.4 (30/07/2026): registros 0000, 0150, C100, C170, C190, D100, D190, E110;
-//  - Guia Prático da EFD Contribuições, versão 1.35 (18/06/2021): registros 0000, C010, C100 e C170 (C100 igual ao da EFD ICMS/IPI).
-// O arquivo é lido como está (nada é corrigido); a codificação é UTF-8 ou ISO-8859-1 (a do PVA), detectada pelo conteúdo.
-
-export type TipoSped = 'icms_ipi' | 'contribuicoes';
-
-/** Nomes dos campos por registro, na ordem do Guia (o 1º é sempre REG). */
-export const LEIAUTE: Record<TipoSped, Record<string, string[]>> = {
-  icms_ipi: {
-    '0000': ['REG', 'COD_VER', 'COD_FIN', 'DT_INI', 'DT_FIN', 'NOME', 'CNPJ', 'CPF', 'UF', 'IE', 'COD_MUN', 'IM', 'SUFRAMA', 'IND_PERFIL', 'IND_ATIV'],
-    '0150': ['REG', 'COD_PART', 'NOME', 'COD_PAIS', 'CNPJ', 'CPF', 'IE', 'COD_MUN', 'SUFRAMA', 'END', 'NUM', 'COMPL', 'BAIRRO'],
-    C100: ['REG', 'IND_OPER', 'IND_EMIT', 'COD_PART', 'COD_MOD', 'COD_SIT', 'SER', 'NUM_DOC', 'CHV_NFE', 'DT_DOC', 'DT_E_S', 'VL_DOC', 'IND_PGTO', 'VL_DESC', 'VL_ABAT_NT', 'VL_MERC', 'IND_FRT', 'VL_FRT', 'VL_SEG', 'VL_OUT_DA', 'VL_BC_ICMS', 'VL_ICMS', 'VL_BC_ICMS_ST', 'VL_ICMS_ST', 'VL_IPI', 'VL_PIS', 'VL_COFINS', 'VL_PIS_ST', 'VL_COFINS_ST'],
-    C170: ['REG', 'NUM_ITEM', 'COD_ITEM', 'DESCR_COMPL', 'QTD', 'UNID', 'VL_ITEM', 'VL_DESC', 'IND_MOV', 'CST_ICMS', 'CFOP', 'COD_NAT', 'VL_BC_ICMS', 'ALIQ_ICMS', 'VL_ICMS', 'VL_BC_ICMS_ST', 'ALIQ_ST', 'VL_ICMS_ST', 'IND_APUR', 'CST_IPI', 'COD_ENQ', 'VL_BC_IPI', 'ALIQ_IPI', 'VL_IPI', 'CST_PIS', 'VL_BC_PIS', 'ALIQ_PIS_PERC', 'QUANT_BC_PIS', 'ALIQ_PIS_REAIS', 'VL_PIS', 'CST_COFINS', 'VL_BC_COFINS', 'ALIQ_COFINS_PERC', 'QUANT_BC_COFINS', 'ALIQ_COFINS_REAIS', 'VL_COFINS', 'COD_CTA', 'VL_ABAT_NT'],
-    C190: ['REG', 'CST_ICMS', 'CFOP', 'ALIQ_ICMS', 'VL_OPR', 'VL_BC_ICMS', 'VL_ICMS', 'VL_BC_ICMS_ST', 'VL_ICMS_ST', 'VL_RED_BC', 'VL_IPI', 'COD_OBS'],
-    D100: ['REG', 'IND_OPER', 'IND_EMIT', 'COD_PART', 'COD_MOD', 'COD_SIT', 'SER', 'SUB', 'NUM_DOC', 'CHV_CTE', 'DT_DOC', 'DT_A_P', 'TP_CT-e', 'CHV_CTE_REF', 'VL_DOC', 'VL_DESC', 'IND_FRT', 'VL_SERV', 'VL_BC_ICMS', 'VL_ICMS', 'VL_NT', 'COD_INF', 'COD_CTA', 'COD_MUN_ORIG', 'COD_MUN_DEST'],
-    D190: ['REG', 'CST_ICMS', 'CFOP', 'ALIQ_ICMS', 'VL_OPR', 'VL_BC_ICMS', 'VL_ICMS', 'VL_RED_BC', 'COD_OBS'],
-    E110: ['REG', 'VL_TOT_DEBITOS', 'VL_AJ_DEBITOS', 'VL_TOT_AJ_DEBITOS', 'VL_ESTORNOS_CRED', 'VL_TOT_CREDITOS', 'VL_AJ_CREDITOS', 'VL_TOT_AJ_CREDITOS', 'VL_ESTORNOS_DEB', 'VL_SLD_CREDOR_ANT', 'VL_SLD_APURADO', 'VL_TOT_DED', 'VL_ICMS_RECOLHER', 'VL_SLD_CREDOR_TRA', 'DEB_ESP'],
-  },
-  contribuicoes: {
-    '0000': ['REG', 'COD_VER', 'TIPO_ESCRIT', 'IND_SIT_ESP', 'NUM_REC_ANTERIOR', 'DT_INI', 'DT_FIN', 'NOME', 'CNPJ', 'UF', 'COD_MUN', 'SUFRAMA', 'IND_NAT_PJ', 'IND_ATIV'],
-    '0150': ['REG', 'COD_PART', 'NOME', 'COD_PAIS', 'CNPJ', 'CPF', 'IE', 'COD_MUN', 'SUFRAMA', 'END', 'NUM', 'COMPL', 'BAIRRO'],
-    C010: ['REG', 'CNPJ', 'IND_ESCRI'],
-    // C170 da EFD Contribuições: mesmos 37 primeiros campos do C170 da EFD ICMS/IPI (sem o VL_ABAT_NT) — Guia 1.35.
-    C170: ['REG', 'NUM_ITEM', 'COD_ITEM', 'DESCR_COMPL', 'QTD', 'UNID', 'VL_ITEM', 'VL_DESC', 'IND_MOV', 'CST_ICMS', 'CFOP', 'COD_NAT', 'VL_BC_ICMS', 'ALIQ_ICMS', 'VL_ICMS', 'VL_BC_ICMS_ST', 'ALIQ_ST', 'VL_ICMS_ST', 'IND_APUR', 'CST_IPI', 'COD_ENQ', 'VL_BC_IPI', 'ALIQ_IPI', 'VL_IPI', 'CST_PIS', 'VL_BC_PIS', 'ALIQ_PIS_PERC', 'QUANT_BC_PIS', 'ALIQ_PIS_REAIS', 'VL_PIS', 'CST_COFINS', 'VL_BC_COFINS', 'ALIQ_COFINS_PERC', 'QUANT_BC_COFINS', 'ALIQ_COFINS_REAIS', 'VL_COFINS', 'COD_CTA'],
-    C100: ['REG', 'IND_OPER', 'IND_EMIT', 'COD_PART', 'COD_MOD', 'COD_SIT', 'SER', 'NUM_DOC', 'CHV_NFE', 'DT_DOC', 'DT_E_S', 'VL_DOC', 'IND_PGTO', 'VL_DESC', 'VL_ABAT_NT', 'VL_MERC', 'IND_FRT', 'VL_FRT', 'VL_SEG', 'VL_OUT_DA', 'VL_BC_ICMS', 'VL_ICMS', 'VL_BC_ICMS_ST', 'VL_ICMS_ST', 'VL_IPI', 'VL_PIS', 'VL_COFINS', 'VL_PIS_ST', 'VL_COFINS_ST'],
-  },
-};
-
-export interface LinhaSped { linha: number; reg: string; campos: string[] }
-
-export interface DocumentoSped {
-  registro: 'C100' | 'D100';
-  linha: number;
-  /** CNPJ do estabelecimento que escriturou (0000 na EFD ICMS/IPI; C010 na EFD Contribuições). */
-  estabelecimento: string;
-  campos: Record<string, string>;
-  /** CNPJ ou CPF do participante (0150 do COD_PART). */
-  participante: string | null;
-  analiticos: { linha: number; campos: Record<string, string> }[];
-  itens: { linha: number; campos: Record<string, string> }[];
-}
-
-export interface ArquivoSped {
-  tipo: TipoSped;
-  versaoLeiaute: string;
-  /** 0 = original, 1 = retificadora (COD_FIN na EFD ICMS/IPI; TIPO_ESCRIT na EFD Contribuições). */
-  retificadora: boolean;
-  dtIni: string; // AAAA-MM-DD
-  dtFin: string;
-  competencia: string; // AAAA-MM
-  nome: string;
-  cnpj: string;
-  uf: string | null;
-  linhas: LinhaSped[];
-  documentos: DocumentoSped[];
-  e110: { linha: number; campos: Record<string, string> } | null;
-  avisos: string[];
-}
-
-/** UTF-8 quando o conteúdo é UTF-8 válido; senão ISO-8859-1 (o padrão do PVA). */
-export function decodificar(bytes: Uint8Array): string {
-  try { return new TextDecoder('utf-8', { fatal: true }).decode(bytes).replace(/^﻿/, ''); } catch { return new TextDecoder('latin1').decode(bytes); }
-}
-
-/** "01072026" → "2026-07-01"; vazio ou inválido → "". */
-export const dataSped = (d: string): string => (/^\\d{8}$/.test(d) ? \`\${d.slice(4)}-\${d.slice(2, 4)}-\${d.slice(0, 2)}\` : '');
-/** "1.234,56" ou "1234,56" → "1234.56"; vazio → "0". */
-export const valorSped = (v: string | undefined): string => { const t = (v ?? '').trim(); if (!t) return '0'; const n = Number(t.replace(/\\./g, '').replace(',', '.')); return Number.isFinite(n) ? String(n) : '0'; };
-
-/** É um arquivo SPED? (primeira linha com conteúdo começa por "|0000|"). */
-export function pareceSped(texto: string): boolean { return /^\\s*\\|0000\\|/.test(texto.slice(0, 200)); }
-
-function nomear(tipo: TipoSped, l: LinhaSped): Record<string, string> {
-  const nomes = LEIAUTE[tipo][l.reg] ?? [];
-  const r: Record<string, string> = {};
-  l.campos.forEach((v, i) => { r[nomes[i] ?? \`CAMPO_\${String(i + 1).padStart(2, '0')}\`] = v; });
-  return r;
-}
-
-export function lerSped(texto: string): ArquivoSped {
-  const linhas: LinhaSped[] = [];
-  texto.split(/\\r?\\n/).forEach((bruta, i) => {
-    const l = bruta.trim();
-    if (!l.startsWith('|')) return;
-    const campos = l.split('|').slice(1, -1);
-    if (campos.length && campos[0]) linhas.push({ linha: i + 1, reg: campos[0], campos });
-    if (campos[0] === '9999') return;
-  });
-  const abertura = linhas[0];
-  if (!abertura || abertura.reg !== '0000') throw new Error('não é um arquivo SPED: a primeira linha não é o registro 0000');
-  // EFD ICMS/IPI: campo 04 é a data inicial; EFD Contribuições: campo 06.
-  const tipo: TipoSped = /^\\d{8}$/.test(abertura.campos[3] ?? '') ? 'icms_ipi' : /^\\d{8}$/.test(abertura.campos[5] ?? '') ? 'contribuicoes' : (() => { throw new Error('registro 0000 fora do leiaute da EFD ICMS/IPI e da EFD Contribuições'); })();
-  const a = nomear(tipo, abertura);
-  const dtIni = dataSped(a.DT_INI ?? '');
-  const avisos: string[] = [];
-  if (!linhas.some((l) => l.reg === '9999')) avisos.push('arquivo sem o registro 9999 (pode estar incompleto)');
-
-  const participantes = new Map<string, string>();
-  for (const l of linhas) if (l.reg === '0150') { const p = nomear(tipo, l); participantes.set(p.COD_PART ?? '', (p.CNPJ || p.CPF || '').trim()); }
-
-  const documentos: DocumentoSped[] = [];
-  let estab = (a.CNPJ ?? '').trim();
-  let atual: DocumentoSped | null = null;
-  let e110: ArquivoSped['e110'] = null;
-  for (const l of linhas) {
-    if (l.reg === 'C010') { estab = (nomear(tipo, l).CNPJ ?? '').trim(); atual = null; continue; }
-    if (l.reg === 'C100' || l.reg === 'D100') {
-      const campos = nomear(tipo, l);
-      atual = { registro: l.reg, linha: l.linha, estabelecimento: estab, campos, participante: participantes.get(campos.COD_PART ?? '') || null, analiticos: [], itens: [] };
-      documentos.push(atual);
-      continue;
-    }
-    if (atual && (l.reg === 'C190' || l.reg === 'D190') && l.reg[0] === atual.registro[0]) { atual.analiticos.push({ linha: l.linha, campos: nomear(tipo, l) }); continue; }
-    if (atual && l.reg === 'C170' && atual.registro === 'C100') { atual.itens.push({ linha: l.linha, campos: nomear(tipo, l) }); continue; }
-    if (l.reg === 'E110' && tipo === 'icms_ipi') { e110 = { linha: l.linha, campos: nomear(tipo, l) }; continue; }
-    // Outro registro de 1º nível do bloco (C/D) fecha o documento atual; filhos de outros tipos (C101, C110…) não.
-    if (atual && /^[CD]\\d00$/.test(l.reg)) atual = null;
-  }
-  return {
-    tipo, versaoLeiaute: a.COD_VER ?? '', retificadora: (tipo === 'icms_ipi' ? a.COD_FIN : a.TIPO_ESCRIT) === '1',
-    dtIni, dtFin: dataSped(a.DT_FIN ?? ''), competencia: dtIni.slice(0, 7), nome: (a.NOME ?? '').trim(), cnpj: (a.CNPJ ?? '').trim(), uf: a.UF || null,
-    linhas, documentos, e110, avisos,
-  };
-}
+`,"../../packages/nucleo/src/sped/leitor.ts":`// Leitor da EFD (SPED Fiscal ICMS/IPI e EFD Contribuições) — etapa S1 do docs/DIAGNOSTICO-MOTOR-AUDITORIA.md.\r
+//\r
+// Leiaute conferido campo a campo com os Guias Práticos (lidos de Desktop\\Eauditoria\\rotina\\guias, só leitura):\r
+//  - Guia Prático da EFD ICMS/IPI, versão 3.2.4 (30/07/2026): registros 0000, 0150, C100, C170, C190, D100, D190, E110;\r
+//  - Guia Prático da EFD Contribuições, versão 1.35 (18/06/2021): registros 0000, C010, C100 e C170 (C100 igual ao da EFD ICMS/IPI).\r
+// O arquivo é lido como está (nada é corrigido); a codificação é UTF-8 ou ISO-8859-1 (a do PVA), detectada pelo conteúdo.\r
+\r
+export type TipoSped = 'icms_ipi' | 'contribuicoes';\r
+\r
+/** Nomes dos campos por registro, na ordem do Guia (o 1º é sempre REG). */\r
+export const LEIAUTE: Record<TipoSped, Record<string, string[]>> = {\r
+  icms_ipi: {\r
+    '0000': ['REG', 'COD_VER', 'COD_FIN', 'DT_INI', 'DT_FIN', 'NOME', 'CNPJ', 'CPF', 'UF', 'IE', 'COD_MUN', 'IM', 'SUFRAMA', 'IND_PERFIL', 'IND_ATIV'],\r
+    '0150': ['REG', 'COD_PART', 'NOME', 'COD_PAIS', 'CNPJ', 'CPF', 'IE', 'COD_MUN', 'SUFRAMA', 'END', 'NUM', 'COMPL', 'BAIRRO'],\r
+    C100: ['REG', 'IND_OPER', 'IND_EMIT', 'COD_PART', 'COD_MOD', 'COD_SIT', 'SER', 'NUM_DOC', 'CHV_NFE', 'DT_DOC', 'DT_E_S', 'VL_DOC', 'IND_PGTO', 'VL_DESC', 'VL_ABAT_NT', 'VL_MERC', 'IND_FRT', 'VL_FRT', 'VL_SEG', 'VL_OUT_DA', 'VL_BC_ICMS', 'VL_ICMS', 'VL_BC_ICMS_ST', 'VL_ICMS_ST', 'VL_IPI', 'VL_PIS', 'VL_COFINS', 'VL_PIS_ST', 'VL_COFINS_ST'],\r
+    C170: ['REG', 'NUM_ITEM', 'COD_ITEM', 'DESCR_COMPL', 'QTD', 'UNID', 'VL_ITEM', 'VL_DESC', 'IND_MOV', 'CST_ICMS', 'CFOP', 'COD_NAT', 'VL_BC_ICMS', 'ALIQ_ICMS', 'VL_ICMS', 'VL_BC_ICMS_ST', 'ALIQ_ST', 'VL_ICMS_ST', 'IND_APUR', 'CST_IPI', 'COD_ENQ', 'VL_BC_IPI', 'ALIQ_IPI', 'VL_IPI', 'CST_PIS', 'VL_BC_PIS', 'ALIQ_PIS_PERC', 'QUANT_BC_PIS', 'ALIQ_PIS_REAIS', 'VL_PIS', 'CST_COFINS', 'VL_BC_COFINS', 'ALIQ_COFINS_PERC', 'QUANT_BC_COFINS', 'ALIQ_COFINS_REAIS', 'VL_COFINS', 'COD_CTA', 'VL_ABAT_NT'],\r
+    C190: ['REG', 'CST_ICMS', 'CFOP', 'ALIQ_ICMS', 'VL_OPR', 'VL_BC_ICMS', 'VL_ICMS', 'VL_BC_ICMS_ST', 'VL_ICMS_ST', 'VL_RED_BC', 'VL_IPI', 'COD_OBS'],\r
+    D100: ['REG', 'IND_OPER', 'IND_EMIT', 'COD_PART', 'COD_MOD', 'COD_SIT', 'SER', 'SUB', 'NUM_DOC', 'CHV_CTE', 'DT_DOC', 'DT_A_P', 'TP_CT-e', 'CHV_CTE_REF', 'VL_DOC', 'VL_DESC', 'IND_FRT', 'VL_SERV', 'VL_BC_ICMS', 'VL_ICMS', 'VL_NT', 'COD_INF', 'COD_CTA', 'COD_MUN_ORIG', 'COD_MUN_DEST'],\r
+    D190: ['REG', 'CST_ICMS', 'CFOP', 'ALIQ_ICMS', 'VL_OPR', 'VL_BC_ICMS', 'VL_ICMS', 'VL_RED_BC', 'COD_OBS'],\r
+    // Inventário (Guia 3.2.4, págs. 36-37 e 266-267): usados no crédito presumido de CBS sobre o estoque (LC 214, art. 381).\r
+    '0200': ['REG', 'COD_ITEM', 'DESCR_ITEM', 'COD_BARRA', 'COD_ANT_ITEM', 'UNID_INV', 'TIPO_ITEM', 'COD_NCM', 'EX_IPI', 'COD_GEN', 'COD_LST', 'ALIQ_ICMS', 'CEST'],\r
+    H005: ['REG', 'DT_INV', 'VL_INV', 'MOT_INV'],\r
+    H010: ['REG', 'COD_ITEM', 'UNID', 'QTD', 'VL_UNIT', 'VL_ITEM', 'IND_PROP', 'COD_PART', 'TXT_COMPL', 'COD_CTA', 'VL_ITEM_IR'],\r
+    E110: ['REG', 'VL_TOT_DEBITOS', 'VL_AJ_DEBITOS', 'VL_TOT_AJ_DEBITOS', 'VL_ESTORNOS_CRED', 'VL_TOT_CREDITOS', 'VL_AJ_CREDITOS', 'VL_TOT_AJ_CREDITOS', 'VL_ESTORNOS_DEB', 'VL_SLD_CREDOR_ANT', 'VL_SLD_APURADO', 'VL_TOT_DED', 'VL_ICMS_RECOLHER', 'VL_SLD_CREDOR_TRA', 'DEB_ESP'],\r
+  },\r
+  contribuicoes: {\r
+    '0000': ['REG', 'COD_VER', 'TIPO_ESCRIT', 'IND_SIT_ESP', 'NUM_REC_ANTERIOR', 'DT_INI', 'DT_FIN', 'NOME', 'CNPJ', 'UF', 'COD_MUN', 'SUFRAMA', 'IND_NAT_PJ', 'IND_ATIV'],\r
+    '0150': ['REG', 'COD_PART', 'NOME', 'COD_PAIS', 'CNPJ', 'CPF', 'IE', 'COD_MUN', 'SUFRAMA', 'END', 'NUM', 'COMPL', 'BAIRRO'],\r
+    C010: ['REG', 'CNPJ', 'IND_ESCRI'],\r
+    // C170 da EFD Contribuições: mesmos 37 primeiros campos do C170 da EFD ICMS/IPI (sem o VL_ABAT_NT) — Guia 1.35.\r
+    C170: ['REG', 'NUM_ITEM', 'COD_ITEM', 'DESCR_COMPL', 'QTD', 'UNID', 'VL_ITEM', 'VL_DESC', 'IND_MOV', 'CST_ICMS', 'CFOP', 'COD_NAT', 'VL_BC_ICMS', 'ALIQ_ICMS', 'VL_ICMS', 'VL_BC_ICMS_ST', 'ALIQ_ST', 'VL_ICMS_ST', 'IND_APUR', 'CST_IPI', 'COD_ENQ', 'VL_BC_IPI', 'ALIQ_IPI', 'VL_IPI', 'CST_PIS', 'VL_BC_PIS', 'ALIQ_PIS_PERC', 'QUANT_BC_PIS', 'ALIQ_PIS_REAIS', 'VL_PIS', 'CST_COFINS', 'VL_BC_COFINS', 'ALIQ_COFINS_PERC', 'QUANT_BC_COFINS', 'ALIQ_COFINS_REAIS', 'VL_COFINS', 'COD_CTA'],\r
+    C100: ['REG', 'IND_OPER', 'IND_EMIT', 'COD_PART', 'COD_MOD', 'COD_SIT', 'SER', 'NUM_DOC', 'CHV_NFE', 'DT_DOC', 'DT_E_S', 'VL_DOC', 'IND_PGTO', 'VL_DESC', 'VL_ABAT_NT', 'VL_MERC', 'IND_FRT', 'VL_FRT', 'VL_SEG', 'VL_OUT_DA', 'VL_BC_ICMS', 'VL_ICMS', 'VL_BC_ICMS_ST', 'VL_ICMS_ST', 'VL_IPI', 'VL_PIS', 'VL_COFINS', 'VL_PIS_ST', 'VL_COFINS_ST'],\r
+  },\r
+};\r
+\r
+export interface LinhaSped { linha: number; reg: string; campos: string[] }\r
+\r
+export interface DocumentoSped {\r
+  registro: 'C100' | 'D100';\r
+  linha: number;\r
+  /** CNPJ do estabelecimento que escriturou (0000 na EFD ICMS/IPI; C010 na EFD Contribuições). */\r
+  estabelecimento: string;\r
+  campos: Record<string, string>;\r
+  /** CNPJ ou CPF do participante (0150 do COD_PART). */\r
+  participante: string | null;\r
+  analiticos: { linha: number; campos: Record<string, string> }[];\r
+  itens: { linha: number; campos: Record<string, string> }[];\r
+}\r
+\r
+export interface ArquivoSped {\r
+  tipo: TipoSped;\r
+  versaoLeiaute: string;\r
+  /** 0 = original, 1 = retificadora (COD_FIN na EFD ICMS/IPI; TIPO_ESCRIT na EFD Contribuições). */\r
+  retificadora: boolean;\r
+  dtIni: string; // AAAA-MM-DD\r
+  dtFin: string;\r
+  competencia: string; // AAAA-MM\r
+  nome: string;\r
+  cnpj: string;\r
+  uf: string | null;\r
+  linhas: LinhaSped[];\r
+  documentos: DocumentoSped[];\r
+  e110: { linha: number; campos: Record<string, string> } | null;\r
+  avisos: string[];\r
+}\r
+\r
+/** UTF-8 quando o conteúdo é UTF-8 válido; senão ISO-8859-1 (o padrão do PVA). */\r
+export function decodificar(bytes: Uint8Array): string {\r
+  try { return new TextDecoder('utf-8', { fatal: true }).decode(bytes).replace(/^﻿/, ''); } catch { return new TextDecoder('latin1').decode(bytes); }\r
+}\r
+\r
+/** "01072026" → "2026-07-01"; vazio ou inválido → "". */\r
+export const dataSped = (d: string): string => (/^\\d{8}$/.test(d) ? \`\${d.slice(4)}-\${d.slice(2, 4)}-\${d.slice(0, 2)}\` : '');\r
+/** "1.234,56" ou "1234,56" → "1234.56"; vazio → "0". */\r
+export const valorSped = (v: string | undefined): string => { const t = (v ?? '').trim(); if (!t) return '0'; const n = Number(t.replace(/\\./g, '').replace(',', '.')); return Number.isFinite(n) ? String(n) : '0'; };\r
+\r
+/** É um arquivo SPED? (primeira linha com conteúdo começa por "|0000|"). */\r
+export function pareceSped(texto: string): boolean { return /^\\s*\\|0000\\|/.test(texto.slice(0, 200)); }\r
+\r
+export function nomear(tipo: TipoSped, l: LinhaSped): Record<string, string> {\r
+  const nomes = LEIAUTE[tipo][l.reg] ?? [];\r
+  const r: Record<string, string> = {};\r
+  l.campos.forEach((v, i) => { r[nomes[i] ?? \`CAMPO_\${String(i + 1).padStart(2, '0')}\`] = v; });\r
+  return r;\r
+}\r
+\r
+export function lerSped(texto: string): ArquivoSped {\r
+  const linhas: LinhaSped[] = [];\r
+  texto.split(/\\r?\\n/).forEach((bruta, i) => {\r
+    const l = bruta.trim();\r
+    if (!l.startsWith('|')) return;\r
+    const campos = l.split('|').slice(1, -1);\r
+    if (campos.length && campos[0]) linhas.push({ linha: i + 1, reg: campos[0], campos });\r
+    if (campos[0] === '9999') return;\r
+  });\r
+  const abertura = linhas[0];\r
+  if (!abertura || abertura.reg !== '0000') throw new Error('não é um arquivo SPED: a primeira linha não é o registro 0000');\r
+  // EFD ICMS/IPI: campo 04 é a data inicial; EFD Contribuições: campo 06.\r
+  const tipo: TipoSped = /^\\d{8}$/.test(abertura.campos[3] ?? '') ? 'icms_ipi' : /^\\d{8}$/.test(abertura.campos[5] ?? '') ? 'contribuicoes' : (() => { throw new Error('registro 0000 fora do leiaute da EFD ICMS/IPI e da EFD Contribuições'); })();\r
+  const a = nomear(tipo, abertura);\r
+  const dtIni = dataSped(a.DT_INI ?? '');\r
+  const avisos: string[] = [];\r
+  if (!linhas.some((l) => l.reg === '9999')) avisos.push('arquivo sem o registro 9999 (pode estar incompleto)');\r
+\r
+  const participantes = new Map<string, string>();\r
+  for (const l of linhas) if (l.reg === '0150') { const p = nomear(tipo, l); participantes.set(p.COD_PART ?? '', (p.CNPJ || p.CPF || '').trim()); }\r
+\r
+  const documentos: DocumentoSped[] = [];\r
+  let estab = (a.CNPJ ?? '').trim();\r
+  let atual: DocumentoSped | null = null;\r
+  let e110: ArquivoSped['e110'] = null;\r
+  for (const l of linhas) {\r
+    if (l.reg === 'C010') { estab = (nomear(tipo, l).CNPJ ?? '').trim(); atual = null; continue; }\r
+    if (l.reg === 'C100' || l.reg === 'D100') {\r
+      const campos = nomear(tipo, l);\r
+      atual = { registro: l.reg, linha: l.linha, estabelecimento: estab, campos, participante: participantes.get(campos.COD_PART ?? '') || null, analiticos: [], itens: [] };\r
+      documentos.push(atual);\r
+      continue;\r
+    }\r
+    if (atual && (l.reg === 'C190' || l.reg === 'D190') && l.reg[0] === atual.registro[0]) { atual.analiticos.push({ linha: l.linha, campos: nomear(tipo, l) }); continue; }\r
+    if (atual && l.reg === 'C170' && atual.registro === 'C100') { atual.itens.push({ linha: l.linha, campos: nomear(tipo, l) }); continue; }\r
+    if (l.reg === 'E110' && tipo === 'icms_ipi') { e110 = { linha: l.linha, campos: nomear(tipo, l) }; continue; }\r
+    // Outro registro de 1º nível do bloco (C/D) fecha o documento atual; filhos de outros tipos (C101, C110…) não.\r
+    if (atual && /^[CD]\\d00$/.test(l.reg)) atual = null;\r
+  }\r
+  return {\r
+    tipo, versaoLeiaute: a.COD_VER ?? '', retificadora: (tipo === 'icms_ipi' ? a.COD_FIN : a.TIPO_ESCRIT) === '1',\r
+    dtIni, dtFin: dataSped(a.DT_FIN ?? ''), competencia: dtIni.slice(0, 7), nome: (a.NOME ?? '').trim(), cnpj: (a.CNPJ ?? '').trim(), uf: a.UF || null,\r
+    linhas, documentos, e110, avisos,\r
+  };\r
+}\r
 `,"../../packages/nucleo/src/sped/tabelas.ts":`// Tabelas oficiais usadas pelas verificações T01 a T04 do SPED (etapa S4): NCM e CFOP com vigência e a TIPI (ADE RFB 001/2026).
 // Geradas a partir das mesmas planilhas da rotina do Eauditoria (rotina\\tabelas, 30/11/2026) e entregues com o programa em
 // nucleo/tabelas-sped (veja origem.json). Sem o arquivo, a verificação correspondente não roda (como na rotina).
@@ -15234,7 +15909,7 @@ import type { DatabaseSync } from 'node:sqlite';\r
 import { arquivoDoBanco, fazerBackup, listarBackups, verificarBackup } from '../dados/backup.ts';\r
 import { backupAntesDeExcluir, estadoDoBackupAutomatico, executarBackupAutomatico } from '../dados/backup-automatico.ts';\r
 import { definirConfiguracao, listarConfiguracao, removerConfiguracao } from '../dados/configuracao.ts';\r
-import { atualizarEmpresa, cadastrarEmpresa, definirEmpresaAtiva, excluirEmpresa, listarEmpresas, REGIMES, soAlfanumericos, usoDaEmpresa, type RegimeTributario } from '../dados/empresas.ts';\r
+import { atualizarEmpresa, cadastrarEmpresa, definirEmpresaAtiva, excluirEmpresa, listarEmpresas, REGIMES, CRITERIOS_CUSTO, REGIMES_PIS_COFINS, soAlfanumericos, usoDaEmpresa, type CriterioCusto, type RegimePisCofins, type RegimeTributario } from '../dados/empresas.ts';\r
 import { excluirDuimp, excluirNota } from '../dados/exclusao.ts';\r
 import { listaDeFechamento } from '../dados/lista-fechamento.ts';\r
 import { fecharCompetencia, historicoFechamentos, reabrirCompetencia, situacaoCompetencia, situacaoDaApuracao } from '../dados/fechamento.ts';\r
@@ -15266,7 +15941,7 @@ const bool = (o: Record<string, unknown>, k: string): boolean => o[k] === true;\
 \r
 function listaEmpresas(db: DatabaseSync, todas: boolean): unknown {\r
   const empresas = listarEmpresas(db, todas).map((e) => ({ ...e, uso: usoDaEmpresa(db, e.cnpj) }));\r
-  return { empresas, regimes: REGIMES };\r
+  return { empresas, regimes: REGIMES, regimesPisCofins: REGIMES_PIS_COFINS, criteriosCusto: CRITERIOS_CUSTO };\r
 }\r
 \r
 /** O que a última apuração do período deixou à mostra na visão do mês (lido do resumo gravado: nenhum cálculo novo). */\r
@@ -15382,12 +16057,14 @@ export function criarRotasDeDados(db: DatabaseSync, opcoes: OpcoesRotas = {}): (
     switch (caminho) {\r
       // ---- empresas ----\r
       case '/api/empresas/cadastrar':\r
-        return ok({ empresa: cadastrarEmpresa(db, { cnpj: texto(c, 'cnpj'), razaoSocial: texto(c, 'razaoSocial'), nomeFantasia: texto(c, 'nomeFantasia', false) || null, regime: (texto(c, 'regime', false) || undefined) as RegimeTributario | undefined, observacao: texto(c, 'observacao', false) || null, ...quem() }) });\r
+        return ok({ empresa: cadastrarEmpresa(db, { cnpj: texto(c, 'cnpj'), razaoSocial: texto(c, 'razaoSocial'), nomeFantasia: texto(c, 'nomeFantasia', false) || null, regime: (texto(c, 'regime', false) || undefined) as RegimeTributario | undefined, regimePisCofins2026: (texto(c, 'regimePisCofins2026', false) || undefined) as RegimePisCofins | undefined, criterioCusto: (texto(c, 'criterioCusto', false) || undefined) as CriterioCusto | undefined, observacao: texto(c, 'observacao', false) || null, ...quem() }) });\r
       case '/api/empresas/atualizar':\r
         return ok({\r
           empresa: atualizarEmpresa(db, texto(c, 'cnpj'), {\r
             razaoSocial: texto(c, 'razaoSocial'), nomeFantasia: typeof c.nomeFantasia === 'string' ? c.nomeFantasia : undefined,\r
-            regime: (texto(c, 'regime', false) || undefined) as RegimeTributario | undefined, observacao: typeof c.observacao === 'string' ? c.observacao : undefined,\r
+            regime: (texto(c, 'regime', false) || undefined) as RegimeTributario | undefined,\r
+            regimePisCofins2026: (texto(c, 'regimePisCofins2026', false) || undefined) as RegimePisCofins | undefined,\r
+            criterioCusto: (texto(c, 'criterioCusto', false) || undefined) as CriterioCusto | undefined, observacao: typeof c.observacao === 'string' ? c.observacao : undefined,\r
           }, quem()),\r
         });\r
       case '/api/empresas/ativar':\r
@@ -15481,6 +16158,113 @@ export function criarRotasDeDados(db: DatabaseSync, opcoes: OpcoesRotas = {}): (
     }\r
   };\r
 }\r
+`,"../../packages/nucleo/src/web/api-estoque.ts":`import type { DatabaseSync } from 'node:sqlite';\r
+import { registrarOperacao } from '../dados/operacoes.ts';\r
+import { apropriarCredito, calcularCreditoEstoque, decidirItem, parcelas, removerDecisao } from '../estoque/credito.ts';\r
+import { memoriaDeCalculo } from '../estoque/memoria.ts';\r
+import { estornosDoEstoque, lancarEstornos } from '../estoque/estorno.ts';\r
+import { DATA_INVENTARIO, inventarioDaPlanilha, inventarioDoBanco, modeloPlanilha } from '../estoque/inventario.ts';\r
+import { corpoObjeto, ErroDeUso, ok, texto, type Pedido, type Resposta } from './comum.ts';\r
+\r
+// Rotas do crédito presumido de CBS sobre o estoque (LC 214/2025, art. 381; Decreto 12.955/2026, arts. 605 a 613).\r
+// Calcular, decidir e apropriar ficam no registro de operações (sem valores de notas).\r
+\r
+function ultimoCalculo(db: DatabaseSync, empresa: string): unknown {\r
+  const c = db.prepare('SELECT * FROM estoque_calculo WHERE empresa_cnpj = ? ORDER BY id DESC LIMIT 1').get(empresa) as Record<string, unknown> | undefined;\r
+  if (!c) return null;\r
+  const itens = (db.prepare('SELECT * FROM estoque_item WHERE calculo_id = ? ORDER BY linha').all(c.id as number) as Record<string, unknown>[])\r
+    .map((i) => ({ ...i, compras: JSON.parse(String(i.compras_json)), compras_json: undefined }));\r
+  const decisoes = db.prepare('SELECT * FROM estoque_decisao WHERE empresa_cnpj = ? AND data_inv = ? ORDER BY cod_item').all(empresa, c.data_inv as string);\r
+  const ajustes = c.apropriado_em ? db.prepare("SELECT id, competencia, valor, revogado_em FROM ajuste_apuracao WHERE empresa_cnpj = ? AND tipo = 'credito_presumido_estoque' AND descricao LIKE ? ORDER BY competencia").all(empresa, \`%(cálculo \${c.id as number},%\`) : [];\r
+  return { calculo: { ...c, avisos: JSON.parse(String(c.avisos_json)), avisos_json: undefined }, itens, decisoes, ajustes, provisorio: true };\r
+}\r
+\r
+export function criarRotasEstoque(db: DatabaseSync): (p: Pedido) => Promise<Resposta | null> {\r
+  return async (p) => {\r
+    if (!p.caminho.startsWith('/api/estoque')) return null;\r
+    if (p.metodo === 'GET') {\r
+      if (p.caminho === '/api/estoque/modelo.xlsx') return { status: 200, arquivo: { nome: 'modelo-inventario-31-12-2026.xlsx', tipo: 'application/vnd.openxmlformats-officedocument.spreadsheetml.sheet', bytes: await modeloPlanilha() } };\r
+      if (p.caminho === '/api/estoque/memoria.xlsx') {\r
+        const id = Number(p.query.get('calculo'));\r
+        if (!Number.isInteger(id) || id <= 0) throw new ErroDeUso('informe o cálculo');\r
+        const m = await memoriaDeCalculo(db, id).catch((e: Error) => { throw new ErroDeUso(e.message, 404); });\r
+        return { status: 200, arquivo: { nome: m.nome, tipo: 'application/vnd.openxmlformats-officedocument.spreadsheetml.sheet', bytes: m.bytes } };\r
+      }\r
+      if (p.caminho === '/api/estoque/estornos') {\r
+        const id = Number(p.query.get('calculo'));\r
+        if (!Number.isInteger(id) || id <= 0) throw new ErroDeUso('informe o cálculo');\r
+        return ok(estornosDoEstoque(db, id));\r
+      }\r
+      const empresa = p.query.get('empresa') ?? '';\r
+      if (!empresa) throw new ErroDeUso('informe a empresa');\r
+      if (p.caminho === '/api/estoque/inventario') {\r
+        // Só o resumo: os itens aparecem depois do cálculo.\r
+        const inv = inventarioDoBanco(db, empresa);\r
+        return ok(inv ? { fonte: inv.fonte, arquivo: inv.nomeArquivo, dtInv: inv.dtInv, vlInv: inv.vlInv, itens: inv.itens.length, terceiros: inv.itens.filter((i) => i.indProp === '2').length, avisos: inv.avisos } : null);\r
+      }\r
+      if (p.caminho === '/api/estoque/calculo') return ok(ultimoCalculo(db, empresa));\r
+      if (p.caminho === '/api/estoque/parcelas') {\r
+        const c = db.prepare('SELECT credito_total FROM estoque_calculo WHERE empresa_cnpj = ? ORDER BY id DESC LIMIT 1').get(empresa) as { credito_total: string } | undefined;\r
+        const comp = p.query.get('competencia') ?? '';\r
+        if (!c || !/^\\d{4}-\\d{2}$/.test(comp)) return ok([]);\r
+        return ok(parcelas(c.credito_total, comp));\r
+      }\r
+      throw new ErroDeUso('rota não encontrada', 404);\r
+    }\r
+    if (p.metodo !== 'POST') throw new ErroDeUso('método não suportado', 405);\r
+    const corpo = corpoObjeto(p);\r
+    const por = texto(corpo, 'por');\r
+    const empresa = texto(corpo, 'empresa', false);\r
+    try {\r
+      switch (p.caminho) {\r
+        case '/api/estoque/calcular': {\r
+          let inv;\r
+          if (corpo.planilha && typeof corpo.planilha === 'object') {\r
+            const pl = corpo.planilha as { nome?: string; base64?: string };\r
+            inv = await inventarioDaPlanilha(new Uint8Array(Buffer.from(String(pl.base64 ?? ''), 'base64')), String(pl.nome ?? 'inventario.xlsx'));\r
+            inv.cnpj = empresa;\r
+          } else {\r
+            inv = inventarioDoBanco(db, empresa);\r
+            if (!inv) throw new ErroDeUso(\`não encontrei o inventário de \${DATA_INVENTARIO.split('-').reverse().join('/')} (H005 motivo 01) nas EFD ICMS/IPI de dezembro a fevereiro desta empresa: importe o SPED ou envie a planilha\`);\r
+          }\r
+          const r = calcularCreditoEstoque(db, empresa, inv, { por, percentualMisto: texto(corpo, 'percentualMisto', false) || null, fontePercentual: texto(corpo, 'fontePercentual', false) || null });\r
+          registrarOperacao(db, { origem: 'web', acao: 'estoque.calcular', usuario: por, alvo: empresa, resultado: 'ok', detalhe: { calculo: r.calculoId, fonte: inv.fonte, itens: r.itens } });\r
+          return ok(r);\r
+        }\r
+        case '/api/estoque/decidir': {\r
+          const decisao = texto(corpo, 'decisao') as 'entra' | 'nao_entra';\r
+          const origem = (texto(corpo, 'origem', false) || null) as 'nacional' | 'importado' | null;\r
+          decidirItem(db, { empresa, codItem: texto(corpo, 'codItem'), decisao, origem, valorInformado: texto(corpo, 'valorInformado', false) || null, creditoImportado: texto(corpo, 'creditoImportado', false) || null, justificativa: texto(corpo, 'justificativa'), por });\r
+          registrarOperacao(db, { origem: 'web', acao: 'estoque.decidir', usuario: por, alvo: \`\${empresa}|\${texto(corpo, 'codItem')}\`, resultado: 'ok', detalhe: { decisao } });\r
+          return ok({ ok: true });\r
+        }\r
+        case '/api/estoque/decisao/remover':\r
+          removerDecisao(db, empresa, texto(corpo, 'codItem'));\r
+          registrarOperacao(db, { origem: 'web', acao: 'estoque.decisao.remover', usuario: por, alvo: \`\${empresa}|\${texto(corpo, 'codItem')}\`, resultado: 'ok' });\r
+          return ok({ ok: true });\r
+        case '/api/estoque/apropriar': {\r
+          const id = Number(corpo.calculoId);\r
+          if (!Number.isInteger(id) || id <= 0) throw new ErroDeUso('informe o cálculo');\r
+          const r = apropriarCredito(db, id, texto(corpo, 'competencia'), por);\r
+          registrarOperacao(db, { origem: 'web', acao: 'estoque.apropriar', usuario: por, alvo: String(id), resultado: 'ok', detalhe: { competencia: texto(corpo, 'competencia'), ajustes: r.ajustes.length } });\r
+          return ok(r);\r
+        }\r
+        case '/api/estoque/estornos/lancar': {\r
+          const id = Number(corpo.calculoId);\r
+          if (!Number.isInteger(id) || id <= 0) throw new ErroDeUso('informe o cálculo');\r
+          const r = lancarEstornos(db, id, por);\r
+          registrarOperacao(db, { origem: 'web', acao: 'estoque.estornar', usuario: por, alvo: String(id), resultado: 'ok', detalhe: { lancados: r.lancados } });\r
+          return ok(r);\r
+        }\r
+        default:\r
+          throw new ErroDeUso('rota não encontrada', 404);\r
+      }\r
+    } catch (e) {\r
+      if (e instanceof ErroDeUso) throw e;\r
+      throw new ErroDeUso((e as Error).message);\r
+    }\r
+  };\r
+}\r
 `,"../../packages/nucleo/src/web/api.ts":`import { verificacoesDoPeriodo } from '../sped/verificacoes.ts';\r
 import { relatorioSped } from '../sped/excel.ts';\r
 import { cruzarContribuicoes, cruzarSped } from '../sped/cruzamento.ts';\r
@@ -15531,6 +16315,7 @@ import { relatorioAuditoria, relatorioCreditos, relatorioNota } from '../relator
 import { exportarTaxcel, OPERACOES_TAXCEL, type OperacaoTaxcel } from '../relatorio/taxcel.ts';\r
 import { criarRotasDeDados } from './api-dados.ts';\r
 import { criarRotasPreNota } from './prenota.ts';\r
+import { criarRotasEstoque } from './api-estoque.ts';\r
 import { compararDeclarada, declaradaAtual, historicoDeclarada, informarDeclarada, type CalculadoParaComparar } from '../dados/declarada.ts';\r
 import { grauDeRisco, valorEmJogo } from '../auditoria/risco.ts';\r
 import { documentosAusentes } from './ausentes.ts';\r
@@ -15808,6 +16593,7 @@ async function comArquivoTemporario(gerar: (caminho: string) => Promise<void>, n
 export function criarRotas(db: DatabaseSync, opcoes: OpcoesRotas = {}): (p: Pedido) => Promise<Resposta> {\r
   const rotasDeDados = criarRotasDeDados(db, opcoes);\r
   const rotasPreNota = criarRotasPreNota(db);\r
+  const rotasEstoque = criarRotasEstoque(db);\r
   // Última conferência com os documentos oficiais: guardada só em memória, para o relatório em Excel sair do mesmo resultado que a tela mostra.\r
   const conferencia: { fontes?: { resultados: ResultadoFonte[]; pasta: string }; tabelas?: { resultado: ResultadoTabelas; pasta: string } } = {};\r
   return async (p) => {\r
@@ -15815,6 +16601,8 @@ export function criarRotas(db: DatabaseSync, opcoes: OpcoesRotas = {}): (p: Pedi
     if (deDados) return deDados;\r
     const dePreNota = await rotasPreNota(p);\r
     if (dePreNota) return dePreNota;\r
+    const deEstoque = await rotasEstoque(p);\r
+    if (deEstoque) return deEstoque;\r
     const { metodo, caminho, query: q } = p;\r
     const leitura = metodo === 'GET';\r
 \r
@@ -17588,268 +18376,272 @@ export function lerCte(cte: No, proc: No | null): DocumentoServico {\r
     },\r
   };\r
 }\r
-`,"../../packages/nucleo/src/xml/leitor.ts":`import { XMLParser } from 'fast-xml-parser';
-import { lerCte, lerNfse } from './leitor-servico.ts';
-import type {
-  Documento, GrupoTributo, IbsCbsItem, Item, Participante, ResultadoLeitura, TotaisIbsCbs,
-} from '../dominio/documento.ts';
-
-type No = Record<string, unknown>;
-
-const parser = new XMLParser({
-  ignoreAttributes: false,
-  attributeNamePrefix: '@',
-  removeNSPrefix: true,
-  parseTagValue: false, // mantém "0.1000" como texto
-  trimValues: true,
-  isArray: (nome) => ['det', 'refNFe', 'NFref'].includes(nome),
-});
-
-const ehNo = (v: unknown): v is No => typeof v === 'object' && v !== null && !Array.isArray(v);
-
-function no(v: unknown, ...caminho: string[]): No | null {
-  let atual: unknown = v;
-  for (const c of caminho) {
-    if (!ehNo(atual)) return null;
-    atual = atual[c];
-  }
-  return ehNo(atual) ? atual : null;
-}
-
-function txt(v: unknown, ...caminho: string[]): string | null {
-  let atual: unknown = v;
-  for (const c of caminho) {
-    if (!ehNo(atual)) return null;
-    atual = atual[c];
-  }
-  return typeof atual === 'string' ? atual : null;
-}
-
-const dec = (v: unknown, ...caminho: string[]): string => txt(v, ...caminho) ?? '0';
-
-/** Primeiro (e único) filho de um grupo "em escolha", ex.: ICMS00/ICMS20..., PISAliq/PISOutr... */
-function filhoUnico(v: No | null): No | null {
-  if (!v) return null;
-  const f = Object.values(v).find(ehNo);
-  return f ?? null;
-}
-
-function participante(v: No | null, comCrt: boolean): Participante {
-  return {
-    doc: txt(v, 'CNPJ') ?? txt(v, 'CPF') ?? txt(v, 'idEstrangeiro'),
-    nome: txt(v, 'xNome'),
-    uf: txt(v, 'UF') ?? txt(v, 'enderEmit', 'UF') ?? txt(v, 'enderDest', 'UF'),
-    codMun: txt(v, 'enderEmit', 'cMun') ?? txt(v, 'enderDest', 'cMun'),
-    crt: comCrt ? txt(v, 'CRT') : null,
-    ...(comCrt ? { ie: txt(v, 'IE') } : {}),
-  };
-}
-
-function grupoTributo(g: No | null, campoAliquota: string, campoValor: string): GrupoTributo | null {
-  if (!g) return null;
-  const red = no(g, 'gRed');
-  const dif = no(g, 'gDif');
-  return {
-    aliquota: txt(g, campoAliquota),
-    reducao: red ? { pRedAliq: txt(red, 'pRedAliq'), pAliqEfet: txt(red, 'pAliqEfet') } : null,
-    diferimento: dif ? { pDif: txt(dif, 'pDif'), vDif: txt(dif, 'vDif') } : null,
-    vDevTrib: txt(g, 'gDevTrib', 'vDevTrib'),
-    valor: txt(g, campoValor),
-  };
-}
-
-function contemChave(v: unknown, chave: string): boolean {
-  if (Array.isArray(v)) return v.some((x) => contemChave(x, chave));
-  if (!ehNo(v)) return false;
-  return chave in v || Object.values(v).some((x) => contemChave(x, chave));
-}
-
-function ibscbs(v: No | null): IbsCbsItem | null {
-  if (!v) return null;
-  const g = no(v, 'gIBSCBS');
-  return {
-    cst: txt(v, 'CST') ?? '',
-    cClassTrib: txt(v, 'cClassTrib') ?? '',
-    grupos: Object.keys(v).filter((k) => ehNo(v[k])),
-    gruposInternos: g ? Object.keys(g).filter((k) => ehNo(g[k])) : [],
-    vBC: txt(g, 'vBC'),
-    uf: grupoTributo(no(g, 'gIBSUF'), 'pIBSUF', 'vIBSUF'),
-    mun: grupoTributo(no(g, 'gIBSMun'), 'pIBSMun', 'vIBSMun'),
-    cbs: grupoTributo(no(g, 'gCBS'), 'pCBS', 'vCBS'),
-    vIBS: txt(g, 'vIBS'),
-    temTribRegular: !!no(g, 'gTribRegular'),
-    temCompraGov: contemChave(v, 'gCompraGov') || contemChave(v, 'gTribCompraGov'),
-    temRedBC: !!no(g, 'gRedBC'),
-    vRedBCIBS: txt(g, 'gRedBC', 'vRedBCIBS'),
-    vRedBCCBS: txt(g, 'gRedBC', 'vRedBCCBS'),
-    indTransicao408: txt(g, 'gCBS', 'indTransicao408'),
-  };
-}
-
-/**
- * Número do item. O padrão da NF-e é o atributo \`<det nItem="1">\`; alguns emissores gravam \`<det><nItem>1</nItem>…\`, fora do padrão.
- * Aceita os dois e, se nenhum trouxer um número válido, usa a posição do item na nota (que é o que o nItem significa).
- */
-export function numeroDoItem(det: unknown, posicao: number): number {
-  const candidatos = [ehNo(det) ? det['@nItem'] : undefined, ehNo(det) ? txt(det, 'nItem') : undefined];
-  for (const c of candidatos) {
-    if (typeof c === 'string' && /^\\d+$/.test(c.trim()) && Number(c) > 0) return Number(c);
-  }
-  return posicao;
-}
-
-function item(det: No, posicao: number): Item {
-  const prod = no(det, 'prod');
-  const imp = no(det, 'imposto');
-  const icms = filhoUnico(no(imp, 'ICMS'));
-  const pis = filhoUnico(no(imp, 'PIS'));
-  const cof = filhoUnico(no(imp, 'COFINS'));
-  const pisSt = no(imp, 'PISST');
-  const cofSt = no(imp, 'COFINSST');
-  const ufDest = no(imp, 'ICMSUFDest');
-  const ref = no(det, 'DFeReferenciado');
-  const refNItem = txt(ref, 'nItem');
-  return {
-    nItem: numeroDoItem(det, posicao),
-    qCom: txt(prod, 'qCom'),
-    refChave: txt(ref, 'chaveAcesso'),
-    refNItem: refNItem && /^\\d+$/.test(refNItem) ? Number(refNItem) : null,
-    cProd: txt(prod, 'cProd'),
-    xProd: txt(prod, 'xProd'),
-    ncm: txt(prod, 'NCM'),
-    cfop: txt(prod, 'CFOP'),
-    cProdANP: txt(prod, 'comb', 'cProdANP'),
-    indBemMovelUsado: txt(prod, 'indBemMovelUsado'),
-    vProd: dec(prod, 'vProd'),
-    vFrete: dec(prod, 'vFrete'),
-    vSeg: dec(prod, 'vSeg'),
-    vDesc: dec(prod, 'vDesc'),
-    vOutro: dec(prod, 'vOutro'),
-    temDI: !!no(prod, 'DI') || (Array.isArray(prod?.DI) && prod.DI.length > 0),
-    nDI: txt(no(prod, 'DI'), 'nDI')?.replace(/[^0-9A-Za-z]/g, '') ?? null,
-    vAFRMM: dec(no(prod, 'DI'), 'vAFRMM'),
-    vII: dec(imp, 'II', 'vII'),
-    vPIS: dec(pis, 'vPIS'),
-    vPISST: dec(pisSt, 'vPIS'),
-    indSomaPISST: txt(pisSt, 'indSomaPISST') === '1',
-    vCOFINS: dec(cof, 'vCOFINS'),
-    vCOFINSST: dec(cofSt, 'vCOFINS'),
-    indSomaCOFINSST: txt(cofSt, 'indSomaCOFINSST') === '1',
-    vICMS: dec(icms, 'vICMS'),
-    vFCP: dec(icms, 'vFCP'),
-    vICMSUFDest: dec(ufDest, 'vICMSUFDest'),
-    vFCPUFDest: dec(ufDest, 'vFCPUFDest'),
-    vICMSMono: dec(icms, 'vICMSMono'),
-    vISSQN: dec(imp, 'ISSQN', 'vISSQN'),
-    vIS: dec(imp, 'IS', 'vIS'),
-    ibscbs: ibscbs(no(imp, 'IBSCBS')),
-  };
-}
-
-function totais(t: No | null): TotaisIbsCbs | null {
-  const x = no(t, 'IBSCBSTot');
-  if (!x) return null;
-  return {
-    vBCIBSCBS: txt(x, 'vBCIBSCBS'),
-    vIBSUF: txt(x, 'gIBS', 'gIBSUF', 'vIBSUF'),
-    vIBSMun: txt(x, 'gIBS', 'gIBSMun', 'vIBSMun'),
-    vIBS: txt(x, 'gIBS', 'vIBS'),
-    vCBS: txt(x, 'gCBS', 'vCBS'),
-    vDifUF: txt(x, 'gIBS', 'gIBSUF', 'vDif'),
-    vDifMun: txt(x, 'gIBS', 'gIBSMun', 'vDif'),
-    vDifCBS: txt(x, 'gCBS', 'vDif'),
-    vDevTribUF: txt(x, 'gIBS', 'gIBSUF', 'vDevTrib'),
-    vDevTribMun: txt(x, 'gIBS', 'gIBSMun', 'vDevTrib'),
-    vDevTribCBS: txt(x, 'gCBS', 'vDevTrib'),
-  };
-}
-
-/** Extrai o elemento <NFe> (com namespace) para validação no XSD, que descreve a NFe e não o nfeProc. */
-export function extrairNFe(xml: string): string | null {
-  const m = /<NFe[\\s>][\\s\\S]*<\\/NFe>/.exec(xml);
-  if (!m) return null;
-  return /^<NFe[^>]*xmlns=/.test(m[0]) ? m[0] : m[0].replace('<NFe', '<NFe xmlns="http://www.portalfiscal.inf.br/nfe"');
-}
-
-export function lerXml(xml: string): ResultadoLeitura {
-  const raiz = parser.parse(xml) as No;
-  const nomeRaiz = Object.keys(raiz).find((k) => k !== '?xml') ?? '';
-
-  const proc = no(raiz, 'nfeProc');
-  const nfe = no(proc ?? raiz, 'NFe');
-  const inf = no(nfe, 'infNFe');
-  if (inf) {
-    const ide = no(inf, 'ide');
-    const dhEmi = txt(ide, 'dhEmi') ?? txt(ide, 'dEmi');
-    const chave = (txt(inf, '@Id') ?? (inf['@Id'] as string | undefined) ?? '').replace(/^NFe/, '');
-    if (!dhEmi || !/^\\d{44}$/.test(chave)) throw new Error('NF-e sem chave de 44 dígitos ou sem data de emissão');
-    const prot = no(proc, 'protNFe', 'infProt');
-    const doc: Documento = {
-      chave,
-      modelo: txt(ide, 'mod') ?? '',
-      serie: txt(ide, 'serie'),
-      numero: txt(ide, 'nNF'),
-      dhEmi,
-      competencia: dhEmi.slice(0, 7),
-      tpNF: txt(ide, 'tpNF'),
-      finNFe: txt(ide, 'finNFe'),
-      tpNFCredito: txt(ide, 'tpNFCredito'),
-      tpNFDebito: txt(ide, 'tpNFDebito'),
-      tpEnteGov: txt(ide, 'gCompraGov', 'tpEnteGov'),
-      pRedutor: txt(ide, 'gCompraGov', 'pRedutor'),
-      tpRegimeIBSCBS: txt(no(inf, 'emit'), 'tpRegimeIBSCBS'),
-      tpAmb: txt(ide, 'tpAmb'),
-      natOp: txt(ide, 'natOp'),
-      emit: participante(no(inf, 'emit'), true),
-      dest: participante(no(inf, 'dest'), false),
-      itens: (Array.isArray(inf.det) ? (inf.det as No[]) : []).map((d, i) => item(d, i + 1)),
-      totais: totais(no(inf, 'total')),
-      protocolo: prot ? { cStat: txt(prot, 'cStat'), nProt: txt(prot, 'nProt'), dhRecbto: txt(prot, 'dhRecbto') } : null,
-      // refNFe é lido como lista (isArray acima): cada NFref pode trazer uma chave; antes da 0.3.25 a lista era descartada e refNFe ficava sempre vazio.
-      refNFe: (Array.isArray(ide?.NFref) ? (ide.NFref as No[]) : []).flatMap((r) => { const v = r.refNFe; return (Array.isArray(v) ? v : [v]).filter((x): x is string => typeof x === 'string' && /^\\d{44}$/.test(x.trim())).map((x) => x.trim()); }),
-    };
-    return { tipo: 'nfe', documento: doc, xmlNFe: extrairNFe(xml) ?? '' };
-  }
-
-  // NFS-e (padrão nacional) e CT-e: um documento por prestação, sem itens (ver leitor-servico.ts)
-  const nfse = no(raiz, 'NFSe');
-  if (nfse && no(nfse, 'infNFSe')) return { tipo: 'nfse', documento: lerNfse(nfse) };
-  const cteProc = no(raiz, 'cteProc');
-  const cte = no(cteProc ?? raiz, 'CTe');
-  if (cte && no(cte, 'infCte')) return { tipo: 'cte', documento: lerCte(cte, cteProc) };
-
-  // Evento de NFS-e (padrão nacional): <evento><infEvento><pedRegEvento><infPedReg><chNFSe/><e101101>…; o tipo é o nome do elemento "eNNNNNN".
-  const pedido = no(raiz, 'evento', 'infEvento', 'pedRegEvento', 'infPedReg');
-  const chNfse = txt(pedido, 'chNFSe');
-  const tpNfse = pedido ? Object.keys(pedido).find((k) => /^e\\d{6}$/.test(k)) : undefined;
-  if (chNfse && tpNfse) return { tipo: 'evento', documento: 'nfse', chave: chNfse, tpEvento: tpNfse.slice(1), nProt: null, dhEvento: txt(pedido, 'dhEvento'), cStat: null };
-  // Evento de CT-e: <procEventoCTe><eventoCTe><infEvento><chCTe/><tpEvento/>…; o retorno do registro (cStat) vem em retEventoCTe.
-  const procEvCte = no(raiz, 'procEventoCTe');
-  const infEvCte = no(procEvCte, 'eventoCTe', 'infEvento');
-  if (procEvCte && txt(infEvCte, 'chCTe') && txt(infEvCte, 'tpEvento')) {
-    return {
-      tipo: 'evento', documento: 'cte', chave: txt(infEvCte, 'chCTe') as string, tpEvento: txt(infEvCte, 'tpEvento') as string,
-      nProt: txt(procEvCte, 'retEventoCTe', 'infEvento', 'nProt'), dhEvento: txt(infEvCte, 'dhEvento'), cStat: txt(procEvCte, 'retEventoCTe', 'infEvento', 'cStat'),
-    };
-  }
-
-  const ev = no(raiz, 'procEventoNFe') ?? no(raiz, 'envEvento') ?? no(raiz, 'evento');
-  if (ev) {
-    const infEv = no(ev, 'evento', 'infEvento') ?? no(ev, 'infEvento');
-    const chave = txt(infEv, 'chNFe');
-    const tp = txt(infEv, 'tpEvento');
-    if (chave && tp) {
-      return {
-        tipo: 'evento',
-        chave,
-        tpEvento: tp,
-        nProt: txt(ev, 'retEvento', 'infEvento', 'nProt'),
-        dhEvento: txt(infEv, 'dhEvento'),
-      };
-    }
-  }
-  return { tipo: 'desconhecido', raiz: nomeRaiz };
-}
+`,"../../packages/nucleo/src/xml/leitor.ts":`import { XMLParser } from 'fast-xml-parser';\r
+import { lerCte, lerNfse } from './leitor-servico.ts';\r
+import type {\r
+  Documento, GrupoTributo, IbsCbsItem, Item, Participante, ResultadoLeitura, TotaisIbsCbs,\r
+} from '../dominio/documento.ts';\r
+\r
+type No = Record<string, unknown>;\r
+\r
+const parser = new XMLParser({\r
+  ignoreAttributes: false,\r
+  attributeNamePrefix: '@',\r
+  removeNSPrefix: true,\r
+  parseTagValue: false, // mantém "0.1000" como texto\r
+  trimValues: true,\r
+  isArray: (nome) => ['det', 'refNFe', 'NFref'].includes(nome),\r
+});\r
+\r
+const ehNo = (v: unknown): v is No => typeof v === 'object' && v !== null && !Array.isArray(v);\r
+\r
+function no(v: unknown, ...caminho: string[]): No | null {\r
+  let atual: unknown = v;\r
+  for (const c of caminho) {\r
+    if (!ehNo(atual)) return null;\r
+    atual = atual[c];\r
+  }\r
+  return ehNo(atual) ? atual : null;\r
+}\r
+\r
+function txt(v: unknown, ...caminho: string[]): string | null {\r
+  let atual: unknown = v;\r
+  for (const c of caminho) {\r
+    if (!ehNo(atual)) return null;\r
+    atual = atual[c];\r
+  }\r
+  return typeof atual === 'string' ? atual : null;\r
+}\r
+\r
+const dec = (v: unknown, ...caminho: string[]): string => txt(v, ...caminho) ?? '0';\r
+\r
+/** Primeiro (e único) filho de um grupo "em escolha", ex.: ICMS00/ICMS20..., PISAliq/PISOutr... */\r
+function filhoUnico(v: No | null): No | null {\r
+  if (!v) return null;\r
+  const f = Object.values(v).find(ehNo);\r
+  return f ?? null;\r
+}\r
+\r
+function participante(v: No | null, comCrt: boolean): Participante {\r
+  return {\r
+    doc: txt(v, 'CNPJ') ?? txt(v, 'CPF') ?? txt(v, 'idEstrangeiro'),\r
+    nome: txt(v, 'xNome'),\r
+    uf: txt(v, 'UF') ?? txt(v, 'enderEmit', 'UF') ?? txt(v, 'enderDest', 'UF'),\r
+    codMun: txt(v, 'enderEmit', 'cMun') ?? txt(v, 'enderDest', 'cMun'),\r
+    crt: comCrt ? txt(v, 'CRT') : null,\r
+    ...(comCrt ? { ie: txt(v, 'IE') } : {}),\r
+  };\r
+}\r
+\r
+function grupoTributo(g: No | null, campoAliquota: string, campoValor: string): GrupoTributo | null {\r
+  if (!g) return null;\r
+  const red = no(g, 'gRed');\r
+  const dif = no(g, 'gDif');\r
+  return {\r
+    aliquota: txt(g, campoAliquota),\r
+    reducao: red ? { pRedAliq: txt(red, 'pRedAliq'), pAliqEfet: txt(red, 'pAliqEfet') } : null,\r
+    diferimento: dif ? { pDif: txt(dif, 'pDif'), vDif: txt(dif, 'vDif') } : null,\r
+    vDevTrib: txt(g, 'gDevTrib', 'vDevTrib'),\r
+    valor: txt(g, campoValor),\r
+  };\r
+}\r
+\r
+function contemChave(v: unknown, chave: string): boolean {\r
+  if (Array.isArray(v)) return v.some((x) => contemChave(x, chave));\r
+  if (!ehNo(v)) return false;\r
+  return chave in v || Object.values(v).some((x) => contemChave(x, chave));\r
+}\r
+\r
+function ibscbs(v: No | null): IbsCbsItem | null {\r
+  if (!v) return null;\r
+  const g = no(v, 'gIBSCBS');\r
+  return {\r
+    cst: txt(v, 'CST') ?? '',\r
+    cClassTrib: txt(v, 'cClassTrib') ?? '',\r
+    grupos: Object.keys(v).filter((k) => ehNo(v[k])),\r
+    gruposInternos: g ? Object.keys(g).filter((k) => ehNo(g[k])) : [],\r
+    vBC: txt(g, 'vBC'),\r
+    uf: grupoTributo(no(g, 'gIBSUF'), 'pIBSUF', 'vIBSUF'),\r
+    mun: grupoTributo(no(g, 'gIBSMun'), 'pIBSMun', 'vIBSMun'),\r
+    cbs: grupoTributo(no(g, 'gCBS'), 'pCBS', 'vCBS'),\r
+    vIBS: txt(g, 'vIBS'),\r
+    temTribRegular: !!no(g, 'gTribRegular'),\r
+    temCompraGov: contemChave(v, 'gCompraGov') || contemChave(v, 'gTribCompraGov'),\r
+    temRedBC: !!no(g, 'gRedBC'),\r
+    vRedBCIBS: txt(g, 'gRedBC', 'vRedBCIBS'),\r
+    vRedBCCBS: txt(g, 'gRedBC', 'vRedBCCBS'),\r
+    indTransicao408: txt(g, 'gCBS', 'indTransicao408'),\r
+  };\r
+}\r
+\r
+/**\r
+ * Número do item. O padrão da NF-e é o atributo \`<det nItem="1">\`; alguns emissores gravam \`<det><nItem>1</nItem>…\`, fora do padrão.\r
+ * Aceita os dois e, se nenhum trouxer um número válido, usa a posição do item na nota (que é o que o nItem significa).\r
+ */\r
+export function numeroDoItem(det: unknown, posicao: number): number {\r
+  const candidatos = [ehNo(det) ? det['@nItem'] : undefined, ehNo(det) ? txt(det, 'nItem') : undefined];\r
+  for (const c of candidatos) {\r
+    if (typeof c === 'string' && /^\\d+$/.test(c.trim()) && Number(c) > 0) return Number(c);\r
+  }\r
+  return posicao;\r
+}\r
+\r
+function item(det: No, posicao: number): Item {\r
+  const prod = no(det, 'prod');\r
+  const imp = no(det, 'imposto');\r
+  const icms = filhoUnico(no(imp, 'ICMS'));\r
+  const pis = filhoUnico(no(imp, 'PIS'));\r
+  const cof = filhoUnico(no(imp, 'COFINS'));\r
+  const pisSt = no(imp, 'PISST');\r
+  const cofSt = no(imp, 'COFINSST');\r
+  const ufDest = no(imp, 'ICMSUFDest');\r
+  const ref = no(det, 'DFeReferenciado');\r
+  const refNItem = txt(ref, 'nItem');\r
+  return {\r
+    nItem: numeroDoItem(det, posicao),\r
+    qCom: txt(prod, 'qCom'),\r
+    uCom: txt(prod, 'uCom'),\r
+    vUnCom: txt(prod, 'vUnCom'),\r
+    cstPis: txt(pis, 'CST'),\r
+    cstCofins: txt(cof, 'CST'),\r
+    refChave: txt(ref, 'chaveAcesso'),\r
+    refNItem: refNItem && /^\\d+$/.test(refNItem) ? Number(refNItem) : null,\r
+    cProd: txt(prod, 'cProd'),\r
+    xProd: txt(prod, 'xProd'),\r
+    ncm: txt(prod, 'NCM'),\r
+    cfop: txt(prod, 'CFOP'),\r
+    cProdANP: txt(prod, 'comb', 'cProdANP'),\r
+    indBemMovelUsado: txt(prod, 'indBemMovelUsado'),\r
+    vProd: dec(prod, 'vProd'),\r
+    vFrete: dec(prod, 'vFrete'),\r
+    vSeg: dec(prod, 'vSeg'),\r
+    vDesc: dec(prod, 'vDesc'),\r
+    vOutro: dec(prod, 'vOutro'),\r
+    temDI: !!no(prod, 'DI') || (Array.isArray(prod?.DI) && prod.DI.length > 0),\r
+    nDI: txt(no(prod, 'DI'), 'nDI')?.replace(/[^0-9A-Za-z]/g, '') ?? null,\r
+    vAFRMM: dec(no(prod, 'DI'), 'vAFRMM'),\r
+    vII: dec(imp, 'II', 'vII'),\r
+    vPIS: dec(pis, 'vPIS'),\r
+    vPISST: dec(pisSt, 'vPIS'),\r
+    indSomaPISST: txt(pisSt, 'indSomaPISST') === '1',\r
+    vCOFINS: dec(cof, 'vCOFINS'),\r
+    vCOFINSST: dec(cofSt, 'vCOFINS'),\r
+    indSomaCOFINSST: txt(cofSt, 'indSomaCOFINSST') === '1',\r
+    vICMS: dec(icms, 'vICMS'),\r
+    vFCP: dec(icms, 'vFCP'),\r
+    vICMSUFDest: dec(ufDest, 'vICMSUFDest'),\r
+    vFCPUFDest: dec(ufDest, 'vFCPUFDest'),\r
+    vICMSMono: dec(icms, 'vICMSMono'),\r
+    vISSQN: dec(imp, 'ISSQN', 'vISSQN'),\r
+    vIS: dec(imp, 'IS', 'vIS'),\r
+    ibscbs: ibscbs(no(imp, 'IBSCBS')),\r
+  };\r
+}\r
+\r
+function totais(t: No | null): TotaisIbsCbs | null {\r
+  const x = no(t, 'IBSCBSTot');\r
+  if (!x) return null;\r
+  return {\r
+    vBCIBSCBS: txt(x, 'vBCIBSCBS'),\r
+    vIBSUF: txt(x, 'gIBS', 'gIBSUF', 'vIBSUF'),\r
+    vIBSMun: txt(x, 'gIBS', 'gIBSMun', 'vIBSMun'),\r
+    vIBS: txt(x, 'gIBS', 'vIBS'),\r
+    vCBS: txt(x, 'gCBS', 'vCBS'),\r
+    vDifUF: txt(x, 'gIBS', 'gIBSUF', 'vDif'),\r
+    vDifMun: txt(x, 'gIBS', 'gIBSMun', 'vDif'),\r
+    vDifCBS: txt(x, 'gCBS', 'vDif'),\r
+    vDevTribUF: txt(x, 'gIBS', 'gIBSUF', 'vDevTrib'),\r
+    vDevTribMun: txt(x, 'gIBS', 'gIBSMun', 'vDevTrib'),\r
+    vDevTribCBS: txt(x, 'gCBS', 'vDevTrib'),\r
+  };\r
+}\r
+\r
+/** Extrai o elemento <NFe> (com namespace) para validação no XSD, que descreve a NFe e não o nfeProc. */\r
+export function extrairNFe(xml: string): string | null {\r
+  const m = /<NFe[\\s>][\\s\\S]*<\\/NFe>/.exec(xml);\r
+  if (!m) return null;\r
+  return /^<NFe[^>]*xmlns=/.test(m[0]) ? m[0] : m[0].replace('<NFe', '<NFe xmlns="http://www.portalfiscal.inf.br/nfe"');\r
+}\r
+\r
+export function lerXml(xml: string): ResultadoLeitura {\r
+  const raiz = parser.parse(xml) as No;\r
+  const nomeRaiz = Object.keys(raiz).find((k) => k !== '?xml') ?? '';\r
+\r
+  const proc = no(raiz, 'nfeProc');\r
+  const nfe = no(proc ?? raiz, 'NFe');\r
+  const inf = no(nfe, 'infNFe');\r
+  if (inf) {\r
+    const ide = no(inf, 'ide');\r
+    const dhEmi = txt(ide, 'dhEmi') ?? txt(ide, 'dEmi');\r
+    const chave = (txt(inf, '@Id') ?? (inf['@Id'] as string | undefined) ?? '').replace(/^NFe/, '');\r
+    if (!dhEmi || !/^\\d{44}$/.test(chave)) throw new Error('NF-e sem chave de 44 dígitos ou sem data de emissão');\r
+    const prot = no(proc, 'protNFe', 'infProt');\r
+    const doc: Documento = {\r
+      chave,\r
+      modelo: txt(ide, 'mod') ?? '',\r
+      serie: txt(ide, 'serie'),\r
+      numero: txt(ide, 'nNF'),\r
+      dhEmi,\r
+      competencia: dhEmi.slice(0, 7),\r
+      tpNF: txt(ide, 'tpNF'),\r
+      finNFe: txt(ide, 'finNFe'),\r
+      tpNFCredito: txt(ide, 'tpNFCredito'),\r
+      tpNFDebito: txt(ide, 'tpNFDebito'),\r
+      tpEnteGov: txt(ide, 'gCompraGov', 'tpEnteGov'),\r
+      pRedutor: txt(ide, 'gCompraGov', 'pRedutor'),\r
+      tpRegimeIBSCBS: txt(no(inf, 'emit'), 'tpRegimeIBSCBS'),\r
+      tpAmb: txt(ide, 'tpAmb'),\r
+      natOp: txt(ide, 'natOp'),\r
+      emit: participante(no(inf, 'emit'), true),\r
+      dest: participante(no(inf, 'dest'), false),\r
+      itens: (Array.isArray(inf.det) ? (inf.det as No[]) : []).map((d, i) => item(d, i + 1)),\r
+      totais: totais(no(inf, 'total')),\r
+      protocolo: prot ? { cStat: txt(prot, 'cStat'), nProt: txt(prot, 'nProt'), dhRecbto: txt(prot, 'dhRecbto') } : null,\r
+      // refNFe é lido como lista (isArray acima): cada NFref pode trazer uma chave; antes da 0.3.25 a lista era descartada e refNFe ficava sempre vazio.\r
+      refNFe: (Array.isArray(ide?.NFref) ? (ide.NFref as No[]) : []).flatMap((r) => { const v = r.refNFe; return (Array.isArray(v) ? v : [v]).filter((x): x is string => typeof x === 'string' && /^\\d{44}$/.test(x.trim())).map((x) => x.trim()); }),\r
+    };\r
+    return { tipo: 'nfe', documento: doc, xmlNFe: extrairNFe(xml) ?? '' };\r
+  }\r
+\r
+  // NFS-e (padrão nacional) e CT-e: um documento por prestação, sem itens (ver leitor-servico.ts)\r
+  const nfse = no(raiz, 'NFSe');\r
+  if (nfse && no(nfse, 'infNFSe')) return { tipo: 'nfse', documento: lerNfse(nfse) };\r
+  const cteProc = no(raiz, 'cteProc');\r
+  const cte = no(cteProc ?? raiz, 'CTe');\r
+  if (cte && no(cte, 'infCte')) return { tipo: 'cte', documento: lerCte(cte, cteProc) };\r
+\r
+  // Evento de NFS-e (padrão nacional): <evento><infEvento><pedRegEvento><infPedReg><chNFSe/><e101101>…; o tipo é o nome do elemento "eNNNNNN".\r
+  const pedido = no(raiz, 'evento', 'infEvento', 'pedRegEvento', 'infPedReg');\r
+  const chNfse = txt(pedido, 'chNFSe');\r
+  const tpNfse = pedido ? Object.keys(pedido).find((k) => /^e\\d{6}$/.test(k)) : undefined;\r
+  if (chNfse && tpNfse) return { tipo: 'evento', documento: 'nfse', chave: chNfse, tpEvento: tpNfse.slice(1), nProt: null, dhEvento: txt(pedido, 'dhEvento'), cStat: null };\r
+  // Evento de CT-e: <procEventoCTe><eventoCTe><infEvento><chCTe/><tpEvento/>…; o retorno do registro (cStat) vem em retEventoCTe.\r
+  const procEvCte = no(raiz, 'procEventoCTe');\r
+  const infEvCte = no(procEvCte, 'eventoCTe', 'infEvento');\r
+  if (procEvCte && txt(infEvCte, 'chCTe') && txt(infEvCte, 'tpEvento')) {\r
+    return {\r
+      tipo: 'evento', documento: 'cte', chave: txt(infEvCte, 'chCTe') as string, tpEvento: txt(infEvCte, 'tpEvento') as string,\r
+      nProt: txt(procEvCte, 'retEventoCTe', 'infEvento', 'nProt'), dhEvento: txt(infEvCte, 'dhEvento'), cStat: txt(procEvCte, 'retEventoCTe', 'infEvento', 'cStat'),\r
+    };\r
+  }\r
+\r
+  const ev = no(raiz, 'procEventoNFe') ?? no(raiz, 'envEvento') ?? no(raiz, 'evento');\r
+  if (ev) {\r
+    const infEv = no(ev, 'evento', 'infEvento') ?? no(ev, 'infEvento');\r
+    const chave = txt(infEv, 'chNFe');\r
+    const tp = txt(infEv, 'tpEvento');\r
+    if (chave && tp) {\r
+      return {\r
+        tipo: 'evento',\r
+        chave,\r
+        tpEvento: tp,\r
+        nProt: txt(ev, 'retEvento', 'infEvento', 'nProt'),\r
+        dhEvento: txt(infEv, 'dhEvento'),\r
+      };\r
+    }\r
+  }\r
+  return { tipo: 'desconhecido', raiz: nomeRaiz };\r
+}\r
 `,"../../packages/nucleo/src/xml/valores-cte.ts":`import { XMLParser } from 'fast-xml-parser';
 
 // Valores do CT-e (modelo 57, leiaute 4.00) de que a conferência precisa: o grupo imp/IBSCBS completo (NT 2025.001, itens 3 e 5; NT 2026.002; NT 2026.004; NT 2026.005),
@@ -18968,6 +19760,106 @@ CREATE TABLE IF NOT EXISTS biblioteca_validacao (
 CREATE INDEX IF NOT EXISTS idx_biblioteca_validacao_chave ON biblioteca_validacao (chave, id);
 CREATE TRIGGER IF NOT EXISTS biblioteca_validacao_sem_alterar BEFORE UPDATE ON biblioteca_validacao BEGIN SELECT RAISE(ABORT, 'validação da biblioteca não pode ser alterada'); END;
 CREATE TRIGGER IF NOT EXISTS biblioteca_validacao_sem_apagar BEFORE DELETE ON biblioteca_validacao BEGIN SELECT RAISE(ABORT, 'validação da biblioteca não pode ser apagada'); END;
+`,"../../packages/nucleo/src/db/migracoes/016-itens-pis-cofins.sql":`-- Migração 16 (12/12/2026): base do crédito presumido de CBS sobre o estoque (LC 214/2025, art. 381; Decreto 12.955/2026,
+-- arts. 605 a 613 — docs/DESENHO-CREDITO-ESTOQUE.md).
+--  - item da NF-e: quantidade, unidade e valor unitário comercial e o CST de PIS e de COFINS. As notas já importadas são
+--    preenchidas a partir do XML guardado (passo em código);
+--  - empresa: regime de PIS/Cofins em 2026 (cumulativo, não cumulativo ou misto), que define a hipótese do art. 381.
+ALTER TABLE item ADD COLUMN q_com TEXT;
+ALTER TABLE item ADD COLUMN u_com TEXT;
+ALTER TABLE item ADD COLUMN v_un_com TEXT;
+ALTER TABLE item ADD COLUMN cst_pis TEXT;
+ALTER TABLE item ADD COLUMN cst_cofins TEXT;
+ALTER TABLE empresa ADD COLUMN regime_pis_cofins_2026 TEXT NOT NULL DEFAULT 'nao_informado'
+  CHECK (regime_pis_cofins_2026 IN ('nao_informado', 'cumulativo', 'nao_cumulativo', 'misto'));
+-- Valor de PIS e COFINS do item (na NF-e de importação, o PIS/COFINS-Importação: art. 381, § 3º, II).
+ALTER TABLE item ADD COLUMN v_pis TEXT;
+ALTER TABLE item ADD COLUMN v_cofins TEXT;
+-- Critério de custo do estoque no IRPJ (decisão do responsável de 12/12/2026: varia por empresa).
+ALTER TABLE empresa ADD COLUMN criterio_custo TEXT NOT NULL DEFAULT 'nao_informado'
+  CHECK (criterio_custo IN ('nao_informado', 'custo_medio', 'peps'));
+
+-- Cálculo do crédito presumido (um por execução; o último vale). Itens com a decisão e a memória de cálculo (art. 606, § 3º).
+CREATE TABLE IF NOT EXISTS estoque_calculo (
+  id                 INTEGER PRIMARY KEY AUTOINCREMENT,
+  empresa_cnpj       TEXT NOT NULL,
+  data_inv           TEXT NOT NULL,
+  fonte              TEXT NOT NULL CHECK (fonte IN ('sped', 'planilha')),
+  arquivo_nome       TEXT,
+  sped_arquivo_id    INTEGER,
+  regime_pis_cofins  TEXT NOT NULL,
+  criterio_custo     TEXT NOT NULL,
+  percentual_misto   TEXT,              -- hipótese III: parcela sem crédito em 2026, informada pelo usuário (0 a 100)
+  fonte_percentual   TEXT,
+  total_inventario   TEXT NOT NULL,
+  base_nacional      TEXT NOT NULL,
+  credito_nacional   TEXT NOT NULL,
+  credito_importado  TEXT NOT NULL,
+  credito_total      TEXT NOT NULL,
+  itens_entra        INTEGER NOT NULL,
+  itens_revisar      INTEGER NOT NULL,
+  itens_nao_entra    INTEGER NOT NULL,
+  avisos_json        TEXT NOT NULL DEFAULT '[]',
+  calculado_em       TEXT NOT NULL,
+  calculado_por      TEXT NOT NULL,
+  apropriado_em      TEXT,              -- competência AAAA-MM da apropriação (até 2027-06)
+  apropriado_registro TEXT,
+  apropriado_por     TEXT
+);
+CREATE INDEX IF NOT EXISTS idx_estoque_calculo_empresa ON estoque_calculo (empresa_cnpj, data_inv);
+
+CREATE TABLE IF NOT EXISTS estoque_item (
+  calculo_id   INTEGER NOT NULL REFERENCES estoque_calculo (id) ON DELETE CASCADE,
+  linha        INTEGER NOT NULL,
+  cod_item     TEXT NOT NULL,
+  descricao    TEXT,
+  ncm          TEXT,
+  tipo_item    TEXT,
+  unid         TEXT,
+  qtd          TEXT NOT NULL,
+  valor        TEXT NOT NULL,          -- custo pelo IRPJ (VL_ITEM_IR, senão VL_ITEM) ou o valor informado (acabado/em processo)
+  origem       TEXT,                   -- nacional | importado | null (sem nota)
+  situacao     TEXT NOT NULL CHECK (situacao IN ('entra', 'nao_entra', 'revisar')),
+  hipotese     TEXT,                   -- I | II | III
+  motivo       TEXT NOT NULL,
+  base_legal   TEXT NOT NULL,
+  base_credito TEXT NOT NULL,          -- valor sobre o qual se aplica 9,25% (nacional) — 0 quando não entra
+  credito      TEXT NOT NULL,
+  compras_json TEXT NOT NULL,          -- notas de compra ligadas (chave, item, CST, qtd, CFOP)
+  decisao_manual INTEGER NOT NULL DEFAULT 0,
+  PRIMARY KEY (calculo_id, linha)
+);
+
+-- Decisão manual de um item em "revisar" (ou correção): vale para os próximos cálculos da mesma empresa e data.
+CREATE TABLE IF NOT EXISTS estoque_decisao (
+  empresa_cnpj   TEXT NOT NULL,
+  data_inv       TEXT NOT NULL,
+  cod_item       TEXT NOT NULL,
+  decisao        TEXT NOT NULL CHECK (decisao IN ('entra', 'nao_entra')),
+  origem         TEXT CHECK (origem IN ('nacional', 'importado')),
+  valor_informado TEXT,                -- acabado/em processo: custo de matéria-prima e embalagem (art. 609, § 2º)
+  credito_importado TEXT,              -- importado: PIS + COFINS-Importação pagos que cabem ao estoque
+  justificativa  TEXT NOT NULL,
+  por            TEXT NOT NULL,
+  em             TEXT NOT NULL,
+  PRIMARY KEY (empresa_cnpj, data_inv, cod_item)
+);
+
+-- Estorno do crédito presumido pelas devoluções, a partir de 01/01/2027, de bens do estoque de abertura (Decreto 12.955/2026, art. 611).
+-- Um por item de nota de devolução: impede lançar duas vezes.
+CREATE TABLE IF NOT EXISTS estoque_estorno (
+  calculo_id   INTEGER NOT NULL REFERENCES estoque_calculo (id),
+  chave        TEXT NOT NULL,
+  n_item       INTEGER NOT NULL,
+  cod_item     TEXT NOT NULL,
+  competencia  TEXT NOT NULL,
+  qtd          TEXT NOT NULL,
+  valor        TEXT NOT NULL,
+  ajuste_id    INTEGER NOT NULL,
+  lancado_em   TEXT NOT NULL,
+  lancado_por  TEXT NOT NULL,
+  PRIMARY KEY (chave, n_item)
+);
 `,"../../packages/nucleo/src/db/schema.sql":`-- Base de regras versionada por vigência. Regras validadas são imutáveis:\r
 -- mudança de tratamento = revogar a regra e cadastrar outra, com vigência própria.\r
 \r
@@ -77310,4 +78202,8 @@ alterado para tamanho variavel 1-4. (NT2011/004)</xs:documentation>
     }
   ]
 }
-`})],s=/* @__PURE__ */ new Map;for(let e of o)for(let[t,n]of Object.entries(e))s.set(`/nucleo/`+t.split(`/packages/nucleo/`)[1],n);function c(e){let t=e instanceof URL?decodeURIComponent(e.pathname):String(e);t=t.replace(/\\/g,`/`);let n=t.indexOf(`/nucleo/`);return n>=0?t.slice(n):t}const l=/* @__PURE__ */ new Map,u=e=>typeof e==`string`?new TextEncoder().encode(e):e instanceof Uint8Array?e:new Uint8Array(e);let d=0;function f(e,t){let n=l.get(c(e));if(n)return typeof t==`string`||t&&typeof t==`object`&&`encoding`in t?new TextDecoder().decode(n):n;let r=s.get(c(e));if(r===void 0)throw Error(`arquivo não disponível no navegador: ${String(e)}`);return r}function p(e){if(n(String(e instanceof URL?e.pathname:e)))return!0;let t=c(e);return l.has(t)?!0:s.has(t)||[...s.keys()].some(e=>e.startsWith(t.replace(/\/$/,``)+`/`))}function m(e){let t=c(e).replace(/\/$/,``)+`/`;return[...new Set([...s.keys()].filter(e=>e.startsWith(t)).map(e=>e.slice(t.length).split(`/`)[0]))]}function h(e){let t=c(e),n=s.has(t);if(!n&&!p(t))throw Error(`não existe: ${t}`);return{isFile:()=>n,isDirectory:()=>!n,size:n?s.get(t).length:0,mtimeMs:0,mtime:/* @__PURE__ */ new Date(0)}}const g=e=>()=>{throw Error(`${e}: não disponível no navegador`)};function _(e,t){l.set(c(e),u(t))}const v=()=>void 0;function y(e){return`${e}${++d}`}function b(e){let t=c(e);for(let e of[...l.keys()])(e===t||e.startsWith(t+`/`))&&l.delete(e)}const x=g(`copiar arquivo`),S=g(`renomear arquivo`),C={readFile:async(e,t)=>f(e,t),writeFile:async(e,t)=>_(e,t)};C.readFile;const w=C.writeFile,T=e=>e.replace(/\\/g,`/`);function E(e){let t=T(e).startsWith(`/`),n=[];for(let t of T(e).split(`/`))t&&t!==`.`&&(t===`..`?n.pop():n.push(t));return(t?`/`:``)+n.join(`/`)}const D=(...e)=>E(e.filter(Boolean).join(`/`)),ee=(...e)=>E(`/`+e.filter(Boolean).join(`/`)),te=(e,t)=>{let n=T(e).split(`/`).filter(Boolean).pop()??``;return t&&n.endsWith(t)?n.slice(0,-t.length):n},O=e=>{let t=T(e).split(`/`);return t.pop(),t.join(`/`)||`/`},k=(e,t)=>{let n=E(e).split(`/`),r=E(t).split(`/`);for(;n.length&&r.length&&n[0]===r[0];)n.shift(),r.shift();return[...n.map(()=>`..`),...r].join(`/`)};var A=/* @__PURE__ */ t((e=>{var t=typeof Uint8Array<`u`&&typeof Uint16Array<`u`&&typeof Int32Array<`u`;function n(e,t){return Object.prototype.hasOwnProperty.call(e,t)}e.assign=function(e){for(var t=Array.prototype.slice.call(arguments,1);t.length;){var r=t.shift();if(r){if(typeof r!=`object`)throw TypeError(r+`must be non-object`);for(var i in r)n(r,i)&&(e[i]=r[i])}}return e},e.shrinkBuf=function(e,t){return e.length===t?e:e.subarray?e.subarray(0,t):(e.length=t,e)};var r={arraySet:function(e,t,n,r,i){if(t.subarray&&e.subarray)e.set(t.subarray(n,n+r),i);else for(var a=0;a<r;a++)e[i+a]=t[n+a]},flattenChunks:function(e){var t,n,r=0,i,a,o;for(t=0,n=e.length;t<n;t++)r+=e[t].length;for(o=new Uint8Array(r),i=0,t=0,n=e.length;t<n;t++)a=e[t],o.set(a,i),i+=a.length;return o}},i={arraySet:function(e,t,n,r,i){for(var a=0;a<r;a++)e[i+a]=t[n+a]},flattenChunks:function(e){return[].concat.apply([],e)}};e.setTyped=function(t){t?(e.Buf8=Uint8Array,e.Buf16=Uint16Array,e.Buf32=Int32Array,e.assign(e,r)):(e.Buf8=Array,e.Buf16=Array,e.Buf32=Array,e.assign(e,i))},e.setTyped(t)})),ne=/* @__PURE__ */ t((e=>{var t=A(),n=4,r=0,i=1,a=2;function o(e){for(var t=e.length;--t>=0;)e[t]=0}var s=0,c=1,l=2,u=3,d=258,f=29,p=256,m=p+1+f,h=30,g=19,_=2*m+1,v=15,y=16,b=7,x=256,S=16,C=17,w=18,T=[0,0,0,0,0,0,0,0,1,1,1,1,2,2,2,2,3,3,3,3,4,4,4,4,5,5,5,5,0],E=[0,0,0,0,1,1,2,2,3,3,4,4,5,5,6,6,7,7,8,8,9,9,10,10,11,11,12,12,13,13],D=[0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,2,3,7],ee=[16,17,18,0,8,7,9,6,10,5,11,4,12,3,13,2,14,1,15],te=512,O=Array((m+2)*2);o(O);var k=Array(h*2);o(k);var ne=Array(te);o(ne);var j=Array(d-u+1);o(j);var M=Array(f);o(M);var re=Array(h);o(re);function N(e,t,n,r,i){this.static_tree=e,this.extra_bits=t,this.extra_base=n,this.elems=r,this.max_length=i,this.has_stree=e&&e.length}var P,F,ie;function I(e,t){this.dyn_tree=e,this.max_code=0,this.stat_desc=t}function L(e){return e<256?ne[e]:ne[256+(e>>>7)]}function ae(e,t){e.pending_buf[e.pending++]=t&255,e.pending_buf[e.pending++]=t>>>8&255}function R(e,t,n){e.bi_valid>y-n?(e.bi_buf|=t<<e.bi_valid&65535,ae(e,e.bi_buf),e.bi_buf=t>>y-e.bi_valid,e.bi_valid+=n-y):(e.bi_buf|=t<<e.bi_valid&65535,e.bi_valid+=n)}function z(e,t,n){R(e,n[t*2],n[t*2+1])}function oe(e,t){var n=0;do n|=e&1,e>>>=1,n<<=1;while(--t>0);return n>>>1}function se(e){e.bi_valid===16?(ae(e,e.bi_buf),e.bi_buf=0,e.bi_valid=0):e.bi_valid>=8&&(e.pending_buf[e.pending++]=e.bi_buf&255,e.bi_buf>>=8,e.bi_valid-=8)}function B(e,t){var n=t.dyn_tree,r=t.max_code,i=t.stat_desc.static_tree,a=t.stat_desc.has_stree,o=t.stat_desc.extra_bits,s=t.stat_desc.extra_base,c=t.stat_desc.max_length,l,u,d,f,p,m,h=0;for(f=0;f<=v;f++)e.bl_count[f]=0;for(n[e.heap[e.heap_max]*2+1]=0,l=e.heap_max+1;l<_;l++)u=e.heap[l],f=n[n[u*2+1]*2+1]+1,f>c&&(f=c,h++),n[u*2+1]=f,u>r||(e.bl_count[f]++,p=0,u>=s&&(p=o[u-s]),m=n[u*2],e.opt_len+=m*(f+p),a&&(e.static_len+=m*(i[u*2+1]+p)));if(h!==0){do{for(f=c-1;e.bl_count[f]===0;)f--;e.bl_count[f]--,e.bl_count[f+1]+=2,e.bl_count[c]--,h-=2}while(h>0);for(f=c;f!==0;f--)for(u=e.bl_count[f];u!==0;)d=e.heap[--l],d>r||(n[d*2+1]!==f&&(e.opt_len+=(f-n[d*2+1])*n[d*2],n[d*2+1]=f),u--)}}function ce(e,t,n){for(var r=Array(v+1),i=0,a=1,o;a<=v;a++)r[a]=i=i+n[a-1]<<1;for(o=0;o<=t;o++){var s=e[o*2+1];s!==0&&(e[o*2]=oe(r[s]++,s))}}function le(){var e,t,n,r,i,a=Array(v+1);for(n=0,r=0;r<f-1;r++)for(M[r]=n,e=0;e<1<<T[r];e++)j[n++]=r;for(j[n-1]=r,i=0,r=0;r<16;r++)for(re[r]=i,e=0;e<1<<E[r];e++)ne[i++]=r;for(i>>=7;r<h;r++)for(re[r]=i<<7,e=0;e<1<<E[r]-7;e++)ne[256+i++]=r;for(t=0;t<=v;t++)a[t]=0;for(e=0;e<=143;)O[e*2+1]=8,e++,a[8]++;for(;e<=255;)O[e*2+1]=9,e++,a[9]++;for(;e<=279;)O[e*2+1]=7,e++,a[7]++;for(;e<=287;)O[e*2+1]=8,e++,a[8]++;for(ce(O,m+1,a),e=0;e<h;e++)k[e*2+1]=5,k[e*2]=oe(e,5);P=new N(O,T,p+1,m,v),F=new N(k,E,0,h,v),ie=new N([],D,0,g,b)}function ue(e){for(var t=0;t<m;t++)e.dyn_ltree[t*2]=0;for(t=0;t<h;t++)e.dyn_dtree[t*2]=0;for(t=0;t<g;t++)e.bl_tree[t*2]=0;e.dyn_ltree[x*2]=1,e.opt_len=e.static_len=0,e.last_lit=e.matches=0}function de(e){e.bi_valid>8?ae(e,e.bi_buf):e.bi_valid>0&&(e.pending_buf[e.pending++]=e.bi_buf),e.bi_buf=0,e.bi_valid=0}function fe(e,n,r,i){de(e),i&&(ae(e,r),ae(e,~r)),t.arraySet(e.pending_buf,e.window,n,r,e.pending),e.pending+=r}function V(e,t,n,r){var i=t*2,a=n*2;return e[i]<e[a]||e[i]===e[a]&&r[t]<=r[n]}function pe(e,t,n){for(var r=e.heap[n],i=n<<1;i<=e.heap_len&&(i<e.heap_len&&V(t,e.heap[i+1],e.heap[i],e.depth)&&i++,!V(t,r,e.heap[i],e.depth));)e.heap[n]=e.heap[i],n=i,i<<=1;e.heap[n]=r}function me(e,t,n){var r,i,a=0,o,s;if(e.last_lit!==0)do r=e.pending_buf[e.d_buf+a*2]<<8|e.pending_buf[e.d_buf+a*2+1],i=e.pending_buf[e.l_buf+a],a++,r===0?z(e,i,t):(o=j[i],z(e,o+p+1,t),s=T[o],s!==0&&(i-=M[o],R(e,i,s)),r--,o=L(r),z(e,o,n),s=E[o],s!==0&&(r-=re[o],R(e,r,s)));while(a<e.last_lit);z(e,x,t)}function H(e,t){var n=t.dyn_tree,r=t.stat_desc.static_tree,i=t.stat_desc.has_stree,a=t.stat_desc.elems,o,s,c=-1,l;for(e.heap_len=0,e.heap_max=_,o=0;o<a;o++)n[o*2]===0?n[o*2+1]=0:(e.heap[++e.heap_len]=c=o,e.depth[o]=0);for(;e.heap_len<2;)l=e.heap[++e.heap_len]=c<2?++c:0,n[l*2]=1,e.depth[l]=0,e.opt_len--,i&&(e.static_len-=r[l*2+1]);for(t.max_code=c,o=e.heap_len>>1;o>=1;o--)pe(e,n,o);l=a;do o=e.heap[1],e.heap[1]=e.heap[e.heap_len--],pe(e,n,1),s=e.heap[1],e.heap[--e.heap_max]=o,e.heap[--e.heap_max]=s,n[l*2]=n[o*2]+n[s*2],e.depth[l]=(e.depth[o]>=e.depth[s]?e.depth[o]:e.depth[s])+1,n[o*2+1]=n[s*2+1]=l,e.heap[1]=l++,pe(e,n,1);while(e.heap_len>=2);e.heap[--e.heap_max]=e.heap[1],B(e,t),ce(n,c,e.bl_count)}function U(e,t,n){var r,i=-1,a,o=t[1],s=0,c=7,l=4;for(o===0&&(c=138,l=3),t[(n+1)*2+1]=65535,r=0;r<=n;r++)a=o,o=t[(r+1)*2+1],++s<c&&a===o||(s<l?e.bl_tree[a*2]+=s:a===0?s<=10?e.bl_tree[C*2]++:e.bl_tree[w*2]++:(a!==i&&e.bl_tree[a*2]++,e.bl_tree[S*2]++),s=0,i=a,o===0?(c=138,l=3):a===o?(c=6,l=3):(c=7,l=4))}function W(e,t,n){var r,i=-1,a,o=t[1],s=0,c=7,l=4;for(o===0&&(c=138,l=3),r=0;r<=n;r++)if(a=o,o=t[(r+1)*2+1],!(++s<c&&a===o)){if(s<l)do z(e,a,e.bl_tree);while(--s!==0);else a===0?s<=10?(z(e,C,e.bl_tree),R(e,s-3,3)):(z(e,w,e.bl_tree),R(e,s-11,7)):(a!==i&&(z(e,a,e.bl_tree),s--),z(e,S,e.bl_tree),R(e,s-3,2));s=0,i=a,o===0?(c=138,l=3):a===o?(c=6,l=3):(c=7,l=4)}}function he(e){var t;for(U(e,e.dyn_ltree,e.l_desc.max_code),U(e,e.dyn_dtree,e.d_desc.max_code),H(e,e.bl_desc),t=g-1;t>=3&&e.bl_tree[ee[t]*2+1]===0;t--);return e.opt_len+=3*(t+1)+5+5+4,t}function G(e,t,n,r){var i;for(R(e,t-257,5),R(e,n-1,5),R(e,r-4,4),i=0;i<r;i++)R(e,e.bl_tree[ee[i]*2+1],3);W(e,e.dyn_ltree,t-1),W(e,e.dyn_dtree,n-1)}function K(e){for(var t=4093624447,n=0;n<=31;n++,t>>>=1)if(t&1&&e.dyn_ltree[n*2]!==0)return r;if(e.dyn_ltree[18]!==0||e.dyn_ltree[20]!==0||e.dyn_ltree[26]!==0)return i;for(n=32;n<p;n++)if(e.dyn_ltree[n*2]!==0)return i;return r}var ge=!1;function q(e){ge||=(le(),!0),e.l_desc=new I(e.dyn_ltree,P),e.d_desc=new I(e.dyn_dtree,F),e.bl_desc=new I(e.bl_tree,ie),e.bi_buf=0,e.bi_valid=0,ue(e)}function J(e,t,n,r){R(e,(s<<1)+ +!!r,3),fe(e,t,n,!0)}function _e(e){R(e,c<<1,3),z(e,x,O),se(e)}function ve(e,t,r,i){var o,s,u=0;e.level>0?(e.strm.data_type===a&&(e.strm.data_type=K(e)),H(e,e.l_desc),H(e,e.d_desc),u=he(e),o=e.opt_len+3+7>>>3,s=e.static_len+3+7>>>3,s<=o&&(o=s)):o=s=r+5,r+4<=o&&t!==-1?J(e,t,r,i):e.strategy===n||s===o?(R(e,(c<<1)+ +!!i,3),me(e,O,k)):(R(e,(l<<1)+ +!!i,3),G(e,e.l_desc.max_code+1,e.d_desc.max_code+1,u+1),me(e,e.dyn_ltree,e.dyn_dtree)),ue(e),i&&de(e)}function Y(e,t,n){return e.pending_buf[e.d_buf+e.last_lit*2]=t>>>8&255,e.pending_buf[e.d_buf+e.last_lit*2+1]=t&255,e.pending_buf[e.l_buf+e.last_lit]=n&255,e.last_lit++,t===0?e.dyn_ltree[n*2]++:(e.matches++,t--,e.dyn_ltree[(j[n]+p+1)*2]++,e.dyn_dtree[L(t)*2]++),e.last_lit===e.lit_bufsize-1}e._tr_init=q,e._tr_stored_block=J,e._tr_flush_block=ve,e._tr_tally=Y,e._tr_align=_e})),j=/* @__PURE__ */ t(((e,t)=>{function n(e,t,n,r){for(var i=e&65535,a=e>>>16&65535,o=0;n!==0;){o=n>2e3?2e3:n,n-=o;do i=i+t[r++]|0,a=a+i|0;while(--o);i%=65521,a%=65521}return i|a<<16}t.exports=n})),M=/* @__PURE__ */ t(((e,t)=>{function n(){for(var e,t=[],n=0;n<256;n++){e=n;for(var r=0;r<8;r++)e=e&1?3988292384^e>>>1:e>>>1;t[n]=e}return t}var r=n();function i(e,t,n,i){var a=r,o=i+n;e^=-1;for(var s=i;s<o;s++)e=e>>>8^a[(e^t[s])&255];return e^-1}t.exports=i})),re=/* @__PURE__ */ t(((e,t)=>{t.exports={2:`need dictionary`,1:`stream end`,0:``,"-1":`file error`,"-2":`stream error`,"-3":`data error`,"-4":`insufficient memory`,"-5":`buffer error`,"-6":`incompatible version`}})),N=/* @__PURE__ */ t((e=>{var t=A(),n=ne(),r=j(),i=M(),a=re(),o=0,s=1,c=3,l=4,u=5,d=0,f=1,p=-2,m=-3,h=-5,g=-1,_=1,v=2,y=3,b=4,x=0,S=2,C=8,w=9,T=15,E=8,D=286,ee=30,te=19,O=2*D+1,k=15,N=3,P=258,F=P+N+1,ie=32,I=42,L=69,ae=73,R=91,z=103,oe=113,se=666,B=1,ce=2,le=3,ue=4,de=3;function fe(e,t){return e.msg=a[t],t}function V(e){return(e<<1)-(e>4?9:0)}function pe(e){for(var t=e.length;--t>=0;)e[t]=0}function me(e){var n=e.state,r=n.pending;r>e.avail_out&&(r=e.avail_out),r!==0&&(t.arraySet(e.output,n.pending_buf,n.pending_out,r,e.next_out),e.next_out+=r,n.pending_out+=r,e.total_out+=r,e.avail_out-=r,n.pending-=r,n.pending===0&&(n.pending_out=0))}function H(e,t){n._tr_flush_block(e,e.block_start>=0?e.block_start:-1,e.strstart-e.block_start,t),e.block_start=e.strstart,me(e.strm)}function U(e,t){e.pending_buf[e.pending++]=t}function W(e,t){e.pending_buf[e.pending++]=t>>>8&255,e.pending_buf[e.pending++]=t&255}function he(e,n,a,o){var s=e.avail_in;return s>o&&(s=o),s===0?0:(e.avail_in-=s,t.arraySet(n,e.input,e.next_in,s,a),e.state.wrap===1?e.adler=r(e.adler,n,s,a):e.state.wrap===2&&(e.adler=i(e.adler,n,s,a)),e.next_in+=s,e.total_in+=s,s)}function G(e,t){var n=e.max_chain_length,r=e.strstart,i,a,o=e.prev_length,s=e.nice_match,c=e.strstart>e.w_size-F?e.strstart-(e.w_size-F):0,l=e.window,u=e.w_mask,d=e.prev,f=e.strstart+P,p=l[r+o-1],m=l[r+o];e.prev_length>=e.good_match&&(n>>=2),s>e.lookahead&&(s=e.lookahead);do if(i=t,l[i+o]===m&&l[i+o-1]===p&&l[i]===l[r]&&l[++i]===l[r+1]){r+=2,i++;do;while(l[++r]===l[++i]&&l[++r]===l[++i]&&l[++r]===l[++i]&&l[++r]===l[++i]&&l[++r]===l[++i]&&l[++r]===l[++i]&&l[++r]===l[++i]&&l[++r]===l[++i]&&r<f);if(a=P-(f-r),r=f-P,a>o){if(e.match_start=t,o=a,a>=s)break;p=l[r+o-1],m=l[r+o]}}while((t=d[t&u])>c&&--n!==0);return o<=e.lookahead?o:e.lookahead}function K(e){var n=e.w_size,r,i,a,o,s;do{if(o=e.window_size-e.lookahead-e.strstart,e.strstart>=n+(n-F)){t.arraySet(e.window,e.window,n,n,0),e.match_start-=n,e.strstart-=n,e.block_start-=n,i=e.hash_size,r=i;do a=e.head[--r],e.head[r]=a>=n?a-n:0;while(--i);i=n,r=i;do a=e.prev[--r],e.prev[r]=a>=n?a-n:0;while(--i);o+=n}if(e.strm.avail_in===0)break;if(i=he(e.strm,e.window,e.strstart+e.lookahead,o),e.lookahead+=i,e.lookahead+e.insert>=N)for(s=e.strstart-e.insert,e.ins_h=e.window[s],e.ins_h=(e.ins_h<<e.hash_shift^e.window[s+1])&e.hash_mask;e.insert&&(e.ins_h=(e.ins_h<<e.hash_shift^e.window[s+N-1])&e.hash_mask,e.prev[s&e.w_mask]=e.head[e.ins_h],e.head[e.ins_h]=s,s++,e.insert--,!(e.lookahead+e.insert<N)););}while(e.lookahead<F&&e.strm.avail_in!==0)}function ge(e,t){var n=65535;for(n>e.pending_buf_size-5&&(n=e.pending_buf_size-5);;){if(e.lookahead<=1){if(K(e),e.lookahead===0&&t===o)return B;if(e.lookahead===0)break}e.strstart+=e.lookahead,e.lookahead=0;var r=e.block_start+n;if((e.strstart===0||e.strstart>=r)&&(e.lookahead=e.strstart-r,e.strstart=r,H(e,!1),e.strm.avail_out===0)||e.strstart-e.block_start>=e.w_size-F&&(H(e,!1),e.strm.avail_out===0))return B}return e.insert=0,t===l?(H(e,!0),e.strm.avail_out===0?le:ue):(e.strstart>e.block_start&&(H(e,!1),e.strm.avail_out),B)}function q(e,t){for(var r,i;;){if(e.lookahead<F){if(K(e),e.lookahead<F&&t===o)return B;if(e.lookahead===0)break}if(r=0,e.lookahead>=N&&(e.ins_h=(e.ins_h<<e.hash_shift^e.window[e.strstart+N-1])&e.hash_mask,r=e.prev[e.strstart&e.w_mask]=e.head[e.ins_h],e.head[e.ins_h]=e.strstart),r!==0&&e.strstart-r<=e.w_size-F&&(e.match_length=G(e,r)),e.match_length>=N){if(i=n._tr_tally(e,e.strstart-e.match_start,e.match_length-N),e.lookahead-=e.match_length,e.match_length<=e.max_lazy_match&&e.lookahead>=N){e.match_length--;do e.strstart++,e.ins_h=(e.ins_h<<e.hash_shift^e.window[e.strstart+N-1])&e.hash_mask,r=e.prev[e.strstart&e.w_mask]=e.head[e.ins_h],e.head[e.ins_h]=e.strstart;while(--e.match_length!==0);e.strstart++}else e.strstart+=e.match_length,e.match_length=0,e.ins_h=e.window[e.strstart],e.ins_h=(e.ins_h<<e.hash_shift^e.window[e.strstart+1])&e.hash_mask}else i=n._tr_tally(e,0,e.window[e.strstart]),e.lookahead--,e.strstart++;if(i&&(H(e,!1),e.strm.avail_out===0))return B}return e.insert=e.strstart<N-1?e.strstart:N-1,t===l?(H(e,!0),e.strm.avail_out===0?le:ue):e.last_lit&&(H(e,!1),e.strm.avail_out===0)?B:ce}function J(e,t){for(var r,i,a;;){if(e.lookahead<F){if(K(e),e.lookahead<F&&t===o)return B;if(e.lookahead===0)break}if(r=0,e.lookahead>=N&&(e.ins_h=(e.ins_h<<e.hash_shift^e.window[e.strstart+N-1])&e.hash_mask,r=e.prev[e.strstart&e.w_mask]=e.head[e.ins_h],e.head[e.ins_h]=e.strstart),e.prev_length=e.match_length,e.prev_match=e.match_start,e.match_length=N-1,r!==0&&e.prev_length<e.max_lazy_match&&e.strstart-r<=e.w_size-F&&(e.match_length=G(e,r),e.match_length<=5&&(e.strategy===_||e.match_length===N&&e.strstart-e.match_start>4096)&&(e.match_length=N-1)),e.prev_length>=N&&e.match_length<=e.prev_length){a=e.strstart+e.lookahead-N,i=n._tr_tally(e,e.strstart-1-e.prev_match,e.prev_length-N),e.lookahead-=e.prev_length-1,e.prev_length-=2;do++e.strstart<=a&&(e.ins_h=(e.ins_h<<e.hash_shift^e.window[e.strstart+N-1])&e.hash_mask,r=e.prev[e.strstart&e.w_mask]=e.head[e.ins_h],e.head[e.ins_h]=e.strstart);while(--e.prev_length!==0);if(e.match_available=0,e.match_length=N-1,e.strstart++,i&&(H(e,!1),e.strm.avail_out===0))return B}else if(e.match_available){if(i=n._tr_tally(e,0,e.window[e.strstart-1]),i&&H(e,!1),e.strstart++,e.lookahead--,e.strm.avail_out===0)return B}else e.match_available=1,e.strstart++,e.lookahead--}return e.match_available&&=(i=n._tr_tally(e,0,e.window[e.strstart-1]),0),e.insert=e.strstart<N-1?e.strstart:N-1,t===l?(H(e,!0),e.strm.avail_out===0?le:ue):e.last_lit&&(H(e,!1),e.strm.avail_out===0)?B:ce}function _e(e,t){for(var r,i,a,s,c=e.window;;){if(e.lookahead<=P){if(K(e),e.lookahead<=P&&t===o)return B;if(e.lookahead===0)break}if(e.match_length=0,e.lookahead>=N&&e.strstart>0&&(a=e.strstart-1,i=c[a],i===c[++a]&&i===c[++a]&&i===c[++a])){s=e.strstart+P;do;while(i===c[++a]&&i===c[++a]&&i===c[++a]&&i===c[++a]&&i===c[++a]&&i===c[++a]&&i===c[++a]&&i===c[++a]&&a<s);e.match_length=P-(s-a),e.match_length>e.lookahead&&(e.match_length=e.lookahead)}if(e.match_length>=N?(r=n._tr_tally(e,1,e.match_length-N),e.lookahead-=e.match_length,e.strstart+=e.match_length,e.match_length=0):(r=n._tr_tally(e,0,e.window[e.strstart]),e.lookahead--,e.strstart++),r&&(H(e,!1),e.strm.avail_out===0))return B}return e.insert=0,t===l?(H(e,!0),e.strm.avail_out===0?le:ue):e.last_lit&&(H(e,!1),e.strm.avail_out===0)?B:ce}function ve(e,t){for(var r;;){if(e.lookahead===0&&(K(e),e.lookahead===0)){if(t===o)return B;break}if(e.match_length=0,r=n._tr_tally(e,0,e.window[e.strstart]),e.lookahead--,e.strstart++,r&&(H(e,!1),e.strm.avail_out===0))return B}return e.insert=0,t===l?(H(e,!0),e.strm.avail_out===0?le:ue):e.last_lit&&(H(e,!1),e.strm.avail_out===0)?B:ce}function Y(e,t,n,r,i){this.good_length=e,this.max_lazy=t,this.nice_length=n,this.max_chain=r,this.func=i}var X=[new Y(0,0,0,0,ge),new Y(4,4,8,4,q),new Y(4,5,16,8,q),new Y(4,6,32,32,q),new Y(4,4,16,16,J),new Y(8,16,32,32,J),new Y(8,16,128,128,J),new Y(8,32,128,256,J),new Y(32,128,258,1024,J),new Y(32,258,258,4096,J)];function ye(e){e.window_size=2*e.w_size,pe(e.head),e.max_lazy_match=X[e.level].max_lazy,e.good_match=X[e.level].good_length,e.nice_match=X[e.level].nice_length,e.max_chain_length=X[e.level].max_chain,e.strstart=0,e.block_start=0,e.lookahead=0,e.insert=0,e.match_length=e.prev_length=N-1,e.match_available=0,e.ins_h=0}function be(){this.strm=null,this.status=0,this.pending_buf=null,this.pending_buf_size=0,this.pending_out=0,this.pending=0,this.wrap=0,this.gzhead=null,this.gzindex=0,this.method=C,this.last_flush=-1,this.w_size=0,this.w_bits=0,this.w_mask=0,this.window=null,this.window_size=0,this.prev=null,this.head=null,this.ins_h=0,this.hash_size=0,this.hash_bits=0,this.hash_mask=0,this.hash_shift=0,this.block_start=0,this.match_length=0,this.prev_match=0,this.match_available=0,this.strstart=0,this.match_start=0,this.lookahead=0,this.prev_length=0,this.max_chain_length=0,this.max_lazy_match=0,this.level=0,this.strategy=0,this.good_match=0,this.nice_match=0,this.dyn_ltree=new t.Buf16(O*2),this.dyn_dtree=new t.Buf16((2*ee+1)*2),this.bl_tree=new t.Buf16((2*te+1)*2),pe(this.dyn_ltree),pe(this.dyn_dtree),pe(this.bl_tree),this.l_desc=null,this.d_desc=null,this.bl_desc=null,this.bl_count=new t.Buf16(k+1),this.heap=new t.Buf16(2*D+1),pe(this.heap),this.heap_len=0,this.heap_max=0,this.depth=new t.Buf16(2*D+1),pe(this.depth),this.l_buf=0,this.lit_bufsize=0,this.last_lit=0,this.d_buf=0,this.opt_len=0,this.static_len=0,this.matches=0,this.insert=0,this.bi_buf=0,this.bi_valid=0}function Z(e){var t;return!e||!e.state?fe(e,p):(e.total_in=e.total_out=0,e.data_type=S,t=e.state,t.pending=0,t.pending_out=0,t.wrap<0&&(t.wrap=-t.wrap),t.status=t.wrap?I:oe,e.adler=t.wrap===2?0:1,t.last_flush=o,n._tr_init(t),d)}function Q(e){var t=Z(e);return t===d&&ye(e.state),t}function xe(e,t){return!e||!e.state||e.state.wrap!==2?p:(e.state.gzhead=t,d)}function Se(e,n,r,i,a,o){if(!e)return p;var s=1;if(n===g&&(n=6),i<0?(s=0,i=-i):i>15&&(s=2,i-=16),a<1||a>w||r!==C||i<8||i>15||n<0||n>9||o<0||o>b)return fe(e,p);i===8&&(i=9);var c=new be;return e.state=c,c.strm=e,c.wrap=s,c.gzhead=null,c.w_bits=i,c.w_size=1<<c.w_bits,c.w_mask=c.w_size-1,c.hash_bits=a+7,c.hash_size=1<<c.hash_bits,c.hash_mask=c.hash_size-1,c.hash_shift=~~((c.hash_bits+N-1)/N),c.window=new t.Buf8(c.w_size*2),c.head=new t.Buf16(c.hash_size),c.prev=new t.Buf16(c.w_size),c.lit_bufsize=1<<a+6,c.pending_buf_size=c.lit_bufsize*4,c.pending_buf=new t.Buf8(c.pending_buf_size),c.d_buf=1*c.lit_bufsize,c.l_buf=3*c.lit_bufsize,c.level=n,c.strategy=o,c.method=r,Q(e)}function Ce(e,t){return Se(e,t,C,T,E,x)}function $(e,t){var r,a,m,g;if(!e||!e.state||t>u||t<0)return e?fe(e,p):p;if(a=e.state,!e.output||!e.input&&e.avail_in!==0||a.status===se&&t!==l)return fe(e,e.avail_out===0?h:p);if(a.strm=e,r=a.last_flush,a.last_flush=t,a.status===I){if(a.wrap===2)e.adler=0,U(a,31),U(a,139),U(a,8),a.gzhead?(U(a,+!!a.gzhead.text+(a.gzhead.hcrc?2:0)+(a.gzhead.extra?4:0)+(a.gzhead.name?8:0)+(a.gzhead.comment?16:0)),U(a,a.gzhead.time&255),U(a,a.gzhead.time>>8&255),U(a,a.gzhead.time>>16&255),U(a,a.gzhead.time>>24&255),U(a,a.level===9?2:a.strategy>=v||a.level<2?4:0),U(a,a.gzhead.os&255),a.gzhead.extra&&a.gzhead.extra.length&&(U(a,a.gzhead.extra.length&255),U(a,a.gzhead.extra.length>>8&255)),a.gzhead.hcrc&&(e.adler=i(e.adler,a.pending_buf,a.pending,0)),a.gzindex=0,a.status=L):(U(a,0),U(a,0),U(a,0),U(a,0),U(a,0),U(a,a.level===9?2:a.strategy>=v||a.level<2?4:0),U(a,de),a.status=oe);else{var _=C+(a.w_bits-8<<4)<<8,b=-1;b=a.strategy>=v||a.level<2?0:a.level<6?1:a.level===6?2:3,_|=b<<6,a.strstart!==0&&(_|=ie),_+=31-_%31,a.status=oe,W(a,_),a.strstart!==0&&(W(a,e.adler>>>16),W(a,e.adler&65535)),e.adler=1}}if(a.status===L){if(a.gzhead.extra){for(m=a.pending;a.gzindex<(a.gzhead.extra.length&65535)&&!(a.pending===a.pending_buf_size&&(a.gzhead.hcrc&&a.pending>m&&(e.adler=i(e.adler,a.pending_buf,a.pending-m,m)),me(e),m=a.pending,a.pending===a.pending_buf_size));)U(a,a.gzhead.extra[a.gzindex]&255),a.gzindex++;a.gzhead.hcrc&&a.pending>m&&(e.adler=i(e.adler,a.pending_buf,a.pending-m,m)),a.gzindex===a.gzhead.extra.length&&(a.gzindex=0,a.status=ae)}else a.status=ae}if(a.status===ae){if(a.gzhead.name){m=a.pending;do{if(a.pending===a.pending_buf_size&&(a.gzhead.hcrc&&a.pending>m&&(e.adler=i(e.adler,a.pending_buf,a.pending-m,m)),me(e),m=a.pending,a.pending===a.pending_buf_size)){g=1;break}g=a.gzindex<a.gzhead.name.length?a.gzhead.name.charCodeAt(a.gzindex++)&255:0,U(a,g)}while(g!==0);a.gzhead.hcrc&&a.pending>m&&(e.adler=i(e.adler,a.pending_buf,a.pending-m,m)),g===0&&(a.gzindex=0,a.status=R)}else a.status=R}if(a.status===R){if(a.gzhead.comment){m=a.pending;do{if(a.pending===a.pending_buf_size&&(a.gzhead.hcrc&&a.pending>m&&(e.adler=i(e.adler,a.pending_buf,a.pending-m,m)),me(e),m=a.pending,a.pending===a.pending_buf_size)){g=1;break}g=a.gzindex<a.gzhead.comment.length?a.gzhead.comment.charCodeAt(a.gzindex++)&255:0,U(a,g)}while(g!==0);a.gzhead.hcrc&&a.pending>m&&(e.adler=i(e.adler,a.pending_buf,a.pending-m,m)),g===0&&(a.status=z)}else a.status=z}if(a.status===z&&(a.gzhead.hcrc?(a.pending+2>a.pending_buf_size&&me(e),a.pending+2<=a.pending_buf_size&&(U(a,e.adler&255),U(a,e.adler>>8&255),e.adler=0,a.status=oe)):a.status=oe),a.pending!==0){if(me(e),e.avail_out===0)return a.last_flush=-1,d}else if(e.avail_in===0&&V(t)<=V(r)&&t!==l)return fe(e,h);if(a.status===se&&e.avail_in!==0)return fe(e,h);if(e.avail_in!==0||a.lookahead!==0||t!==o&&a.status!==se){var x=a.strategy===v?ve(a,t):a.strategy===y?_e(a,t):X[a.level].func(a,t);if((x===le||x===ue)&&(a.status=se),x===B||x===le)return e.avail_out===0&&(a.last_flush=-1),d;if(x===ce&&(t===s?n._tr_align(a):t!==u&&(n._tr_stored_block(a,0,0,!1),t===c&&(pe(a.head),a.lookahead===0&&(a.strstart=0,a.block_start=0,a.insert=0))),me(e),e.avail_out===0))return a.last_flush=-1,d}return t===l?a.wrap<=0?f:(a.wrap===2?(U(a,e.adler&255),U(a,e.adler>>8&255),U(a,e.adler>>16&255),U(a,e.adler>>24&255),U(a,e.total_in&255),U(a,e.total_in>>8&255),U(a,e.total_in>>16&255),U(a,e.total_in>>24&255)):(W(a,e.adler>>>16),W(a,e.adler&65535)),me(e),a.wrap>0&&(a.wrap=-a.wrap),a.pending===0?f:d):d}function we(e){var t;return!e||!e.state?p:(t=e.state.status,t!==I&&t!==L&&t!==ae&&t!==R&&t!==z&&t!==oe&&t!==se?fe(e,p):(e.state=null,t===oe?fe(e,m):d))}function Te(e,n){var i=n.length,a,o,s,c,l,u,f,m;if(!e||!e.state||(a=e.state,c=a.wrap,c===2||c===1&&a.status!==I||a.lookahead))return p;for(c===1&&(e.adler=r(e.adler,n,i,0)),a.wrap=0,i>=a.w_size&&(c===0&&(pe(a.head),a.strstart=0,a.block_start=0,a.insert=0),m=new t.Buf8(a.w_size),t.arraySet(m,n,i-a.w_size,a.w_size,0),n=m,i=a.w_size),l=e.avail_in,u=e.next_in,f=e.input,e.avail_in=i,e.next_in=0,e.input=n,K(a);a.lookahead>=N;){o=a.strstart,s=a.lookahead-(N-1);do a.ins_h=(a.ins_h<<a.hash_shift^a.window[o+N-1])&a.hash_mask,a.prev[o&a.w_mask]=a.head[a.ins_h],a.head[a.ins_h]=o,o++;while(--s);a.strstart=o,a.lookahead=N-1,K(a)}return a.strstart+=a.lookahead,a.block_start=a.strstart,a.insert=a.lookahead,a.lookahead=0,a.match_length=a.prev_length=N-1,a.match_available=0,e.next_in=u,e.input=f,e.avail_in=l,a.wrap=c,d}e.deflateInit=Ce,e.deflateInit2=Se,e.deflateReset=Q,e.deflateResetKeep=Z,e.deflateSetHeader=xe,e.deflate=$,e.deflateEnd=we,e.deflateSetDictionary=Te,e.deflateInfo=`pako deflate (from Nodeca project)`})),P=/* @__PURE__ */ t((e=>{var t=A(),n=!0,r=!0;try{String.fromCharCode.apply(null,[0])}catch{n=!1}try{String.fromCharCode.apply(null,/* @__PURE__ */ new Uint8Array(1))}catch{r=!1}for(var i=new t.Buf8(256),a=0;a<256;a++)i[a]=a>=252?6:a>=248?5:a>=240?4:a>=224?3:a>=192?2:1;i[254]=i[254]=1,e.string2buf=function(e){var n,r,i,a,o,s=e.length,c=0;for(a=0;a<s;a++)r=e.charCodeAt(a),(r&64512)==55296&&a+1<s&&(i=e.charCodeAt(a+1),(i&64512)==56320&&(r=65536+(r-55296<<10)+(i-56320),a++)),c+=r<128?1:r<2048?2:r<65536?3:4;for(n=new t.Buf8(c),o=0,a=0;o<c;a++)r=e.charCodeAt(a),(r&64512)==55296&&a+1<s&&(i=e.charCodeAt(a+1),(i&64512)==56320&&(r=65536+(r-55296<<10)+(i-56320),a++)),r<128?n[o++]=r:r<2048?(n[o++]=192|r>>>6,n[o++]=128|r&63):r<65536?(n[o++]=224|r>>>12,n[o++]=128|r>>>6&63,n[o++]=128|r&63):(n[o++]=240|r>>>18,n[o++]=128|r>>>12&63,n[o++]=128|r>>>6&63,n[o++]=128|r&63);return n};function o(e,i){if(i<65534&&(e.subarray&&r||!e.subarray&&n))return String.fromCharCode.apply(null,t.shrinkBuf(e,i));for(var a=``,o=0;o<i;o++)a+=String.fromCharCode(e[o]);return a}e.buf2binstring=function(e){return o(e,e.length)},e.binstring2buf=function(e){for(var n=new t.Buf8(e.length),r=0,i=n.length;r<i;r++)n[r]=e.charCodeAt(r);return n},e.buf2string=function(e,t){var n,r,a,s,c=t||e.length,l=Array(c*2);for(r=0,n=0;n<c;)if(a=e[n++],a<128)l[r++]=a;else if(s=i[a],s>4)l[r++]=65533,n+=s-1;else{for(a&=s===2?31:s===3?15:7;s>1&&n<c;)a=a<<6|e[n++]&63,s--;s>1?l[r++]=65533:a<65536?l[r++]=a:(a-=65536,l[r++]=55296|a>>10&1023,l[r++]=56320|a&1023)}return o(l,r)},e.utf8border=function(e,t){var n;for(t||=e.length,t>e.length&&(t=e.length),n=t-1;n>=0&&(e[n]&192)==128;)n--;return n<0||n===0?t:n+i[e[n]]>t?n:t}})),F=/* @__PURE__ */ t(((e,t)=>{function n(){this.input=null,this.next_in=0,this.avail_in=0,this.total_in=0,this.output=null,this.next_out=0,this.avail_out=0,this.total_out=0,this.msg=``,this.state=null,this.data_type=2,this.adler=0}t.exports=n})),ie=/* @__PURE__ */ t((e=>{var t=N(),n=A(),r=P(),i=re(),a=F(),o=Object.prototype.toString,s=0,c=4,l=0,u=1,d=2,f=-1,p=0,m=8;function h(e){if(!(this instanceof h))return new h(e);this.options=n.assign({level:f,method:m,chunkSize:16384,windowBits:15,memLevel:8,strategy:p,to:``},e||{});var s=this.options;s.raw&&s.windowBits>0?s.windowBits=-s.windowBits:s.gzip&&s.windowBits>0&&s.windowBits<16&&(s.windowBits+=16),this.err=0,this.msg=``,this.ended=!1,this.chunks=[],this.strm=new a,this.strm.avail_out=0;var c=t.deflateInit2(this.strm,s.level,s.method,s.windowBits,s.memLevel,s.strategy);if(c!==l)throw Error(i[c]);if(s.header&&t.deflateSetHeader(this.strm,s.header),s.dictionary){var u=typeof s.dictionary==`string`?r.string2buf(s.dictionary):o.call(s.dictionary)===`[object ArrayBuffer]`?new Uint8Array(s.dictionary):s.dictionary;if(c=t.deflateSetDictionary(this.strm,u),c!==l)throw Error(i[c]);this._dict_set=!0}}h.prototype.push=function(e,i){var a=this.strm,f=this.options.chunkSize,p,m;if(this.ended)return!1;m=i===~~i?i:i===!0?c:s,a.input=typeof e==`string`?r.string2buf(e):o.call(e)===`[object ArrayBuffer]`?new Uint8Array(e):e,a.next_in=0,a.avail_in=a.input.length;do{if(a.avail_out===0&&(a.output=new n.Buf8(f),a.next_out=0,a.avail_out=f),p=t.deflate(a,m),p!==u&&p!==l)return this.onEnd(p),this.ended=!0,!1;(a.avail_out===0||a.avail_in===0&&(m===c||m===d))&&(this.options.to===`string`?this.onData(r.buf2binstring(n.shrinkBuf(a.output,a.next_out))):this.onData(n.shrinkBuf(a.output,a.next_out)))}while((a.avail_in>0||a.avail_out===0)&&p!==u);return m===c?(p=t.deflateEnd(this.strm),this.onEnd(p),this.ended=!0,p===l):(m===d&&(this.onEnd(l),a.avail_out=0),!0)},h.prototype.onData=function(e){this.chunks.push(e)},h.prototype.onEnd=function(e){e===l&&(this.result=this.options.to===`string`?this.chunks.join(``):n.flattenChunks(this.chunks)),this.chunks=[],this.err=e,this.msg=this.strm.msg};function g(e,t){var n=new h(t);if(n.push(e,!0),n.err)throw n.msg||i[n.err];return n.result}function _(e,t){return t||={},t.raw=!0,g(e,t)}function v(e,t){return t||={},t.gzip=!0,g(e,t)}e.Deflate=h,e.deflate=g,e.deflateRaw=_,e.gzip=v})),I=/* @__PURE__ */ t(((e,t)=>{t.exports=function(e,t){var n=e.state,r=e.next_in,i,a,o,s,c,l,u,d,f,p,m,h,g,_,v,y,b,x,S,C,w,T=e.input,E;i=r+(e.avail_in-5),a=e.next_out,E=e.output,o=a-(t-e.avail_out),s=a+(e.avail_out-257),c=n.dmax,l=n.wsize,u=n.whave,d=n.wnext,f=n.window,p=n.hold,m=n.bits,h=n.lencode,g=n.distcode,_=(1<<n.lenbits)-1,v=(1<<n.distbits)-1;top:do{m<15&&(p+=T[r++]<<m,m+=8,p+=T[r++]<<m,m+=8),y=h[p&_];dolen:for(;;){if(b=y>>>24,p>>>=b,m-=b,b=y>>>16&255,b===0)E[a++]=y&65535;else if(b&16){x=y&65535,b&=15,b&&(m<b&&(p+=T[r++]<<m,m+=8),x+=p&(1<<b)-1,p>>>=b,m-=b),m<15&&(p+=T[r++]<<m,m+=8,p+=T[r++]<<m,m+=8),y=g[p&v];dodist:for(;;){if(b=y>>>24,p>>>=b,m-=b,b=y>>>16&255,b&16){if(S=y&65535,b&=15,m<b&&(p+=T[r++]<<m,m+=8,m<b&&(p+=T[r++]<<m,m+=8)),S+=p&(1<<b)-1,S>c){e.msg=`invalid distance too far back`,n.mode=30;break top}if(p>>>=b,m-=b,b=a-o,S>b){if(b=S-b,b>u&&n.sane){e.msg=`invalid distance too far back`,n.mode=30;break top}if(C=0,w=f,d===0){if(C+=l-b,b<x){x-=b;do E[a++]=f[C++];while(--b);C=a-S,w=E}}else if(d<b){if(C+=l+d-b,b-=d,b<x){x-=b;do E[a++]=f[C++];while(--b);if(C=0,d<x){b=d,x-=b;do E[a++]=f[C++];while(--b);C=a-S,w=E}}}else if(C+=d-b,b<x){x-=b;do E[a++]=f[C++];while(--b);C=a-S,w=E}for(;x>2;)E[a++]=w[C++],E[a++]=w[C++],E[a++]=w[C++],x-=3;x&&(E[a++]=w[C++],x>1&&(E[a++]=w[C++]))}else{C=a-S;do E[a++]=E[C++],E[a++]=E[C++],E[a++]=E[C++],x-=3;while(x>2);x&&(E[a++]=E[C++],x>1&&(E[a++]=E[C++]))}}else if(b&64){e.msg=`invalid distance code`,n.mode=30;break top}else{y=g[(y&65535)+(p&(1<<b)-1)];continue dodist}break}}else if(!(b&64)){y=h[(y&65535)+(p&(1<<b)-1)];continue dolen}else if(b&32){n.mode=12;break top}else{e.msg=`invalid literal/length code`,n.mode=30;break top}break}}while(r<i&&a<s);x=m>>3,r-=x,m-=x<<3,p&=(1<<m)-1,e.next_in=r,e.next_out=a,e.avail_in=r<i?5+(i-r):5-(r-i),e.avail_out=a<s?257+(s-a):257-(a-s),n.hold=p,n.bits=m}})),L=/* @__PURE__ */ t(((e,t)=>{var n=A(),r=15,i=852,a=592,o=0,s=1,c=2,l=[3,4,5,6,7,8,9,10,11,13,15,17,19,23,27,31,35,43,51,59,67,83,99,115,131,163,195,227,258,0,0],u=[16,16,16,16,16,16,16,16,17,17,17,17,18,18,18,18,19,19,19,19,20,20,20,20,21,21,21,21,16,72,78],d=[1,2,3,4,5,7,9,13,17,25,33,49,65,97,129,193,257,385,513,769,1025,1537,2049,3073,4097,6145,8193,12289,16385,24577,0,0],f=[16,16,16,16,17,17,18,18,19,19,20,20,21,21,22,22,23,23,24,24,25,25,26,26,27,27,28,28,29,29,64,64];t.exports=function(e,t,p,m,h,g,_,v){var y=v.bits,b=0,x=0,S=0,C=0,w=0,T=0,E=0,D=0,ee=0,te=0,O,k,A,ne,j,M=null,re=0,N,P=new n.Buf16(r+1),F=new n.Buf16(r+1),ie=null,I=0,L,ae,R;for(b=0;b<=r;b++)P[b]=0;for(x=0;x<m;x++)P[t[p+x]]++;for(w=y,C=r;C>=1&&P[C]===0;C--);if(w>C&&(w=C),C===0)return h[g++]=20971520,h[g++]=20971520,v.bits=1,0;for(S=1;S<C&&P[S]===0;S++);for(w<S&&(w=S),D=1,b=1;b<=r;b++)if(D<<=1,D-=P[b],D<0)return-1;if(D>0&&(e===o||C!==1))return-1;for(F[1]=0,b=1;b<r;b++)F[b+1]=F[b]+P[b];for(x=0;x<m;x++)t[p+x]!==0&&(_[F[t[p+x]]++]=x);if(e===o?(M=ie=_,N=19):e===s?(M=l,re-=257,ie=u,I-=257,N=256):(M=d,ie=f,N=-1),te=0,x=0,b=S,j=g,T=w,E=0,A=-1,ee=1<<w,ne=ee-1,e===s&&ee>i||e===c&&ee>a)return 1;for(;;){L=b-E,_[x]<N?(ae=0,R=_[x]):_[x]>N?(ae=ie[I+_[x]],R=M[re+_[x]]):(ae=96,R=0),O=1<<b-E,k=1<<T,S=k;do k-=O,h[j+(te>>E)+k]=L<<24|ae<<16|R;while(k!==0);for(O=1<<b-1;te&O;)O>>=1;if(O===0?te=0:(te&=O-1,te+=O),x++,--P[b]===0){if(b===C)break;b=t[p+_[x]]}if(b>w&&(te&ne)!==A){for(E===0&&(E=w),j+=S,T=b-E,D=1<<T;T+E<C&&(D-=P[T+E],!(D<=0));)T++,D<<=1;if(ee+=1<<T,e===s&&ee>i||e===c&&ee>a)return 1;A=te&ne,h[A]=w<<24|T<<16|j-g}}return te!==0&&(h[j+te]=b-E<<24|4194304),v.bits=w,0}})),ae=/* @__PURE__ */ t((e=>{var t=A(),n=j(),r=M(),i=I(),a=L(),o=0,s=1,c=2,l=4,u=5,d=6,f=0,p=1,m=2,h=-2,g=-3,_=-4,v=-5,y=8,b=1,x=2,S=3,C=4,w=5,T=6,E=7,D=8,ee=9,te=10,O=11,k=12,ne=13,re=14,N=15,P=16,F=17,ie=18,ae=19,R=20,z=21,oe=22,se=23,B=24,ce=25,le=26,ue=27,de=28,fe=29,V=30,pe=31,me=32,H=852,U=592,W=15;function he(e){return(e>>>24&255)+(e>>>8&65280)+((e&65280)<<8)+((e&255)<<24)}function G(){this.mode=0,this.last=!1,this.wrap=0,this.havedict=!1,this.flags=0,this.dmax=0,this.check=0,this.total=0,this.head=null,this.wbits=0,this.wsize=0,this.whave=0,this.wnext=0,this.window=null,this.hold=0,this.bits=0,this.length=0,this.offset=0,this.extra=0,this.lencode=null,this.distcode=null,this.lenbits=0,this.distbits=0,this.ncode=0,this.nlen=0,this.ndist=0,this.have=0,this.next=null,this.lens=new t.Buf16(320),this.work=new t.Buf16(288),this.lendyn=null,this.distdyn=null,this.sane=0,this.back=0,this.was=0}function K(e){var n;return!e||!e.state?h:(n=e.state,e.total_in=e.total_out=n.total=0,e.msg=``,n.wrap&&(e.adler=n.wrap&1),n.mode=b,n.last=0,n.havedict=0,n.dmax=32768,n.head=null,n.hold=0,n.bits=0,n.lencode=n.lendyn=new t.Buf32(H),n.distcode=n.distdyn=new t.Buf32(U),n.sane=1,n.back=-1,f)}function ge(e){var t;return!e||!e.state?h:(t=e.state,t.wsize=0,t.whave=0,t.wnext=0,K(e))}function q(e,t){var n,r;return!e||!e.state||(r=e.state,t<0?(n=0,t=-t):(n=(t>>4)+1,t<48&&(t&=15)),t&&(t<8||t>15))?h:(r.window!==null&&r.wbits!==t&&(r.window=null),r.wrap=n,r.wbits=t,ge(e))}function J(e,t){var n,r;return e?(r=new G,e.state=r,r.window=null,n=q(e,t),n!==f&&(e.state=null),n):h}function _e(e){return J(e,W)}var ve=!0,Y,X;function ye(e){if(ve){var n;for(Y=new t.Buf32(512),X=new t.Buf32(32),n=0;n<144;)e.lens[n++]=8;for(;n<256;)e.lens[n++]=9;for(;n<280;)e.lens[n++]=7;for(;n<288;)e.lens[n++]=8;for(a(s,e.lens,0,288,Y,0,e.work,{bits:9}),n=0;n<32;)e.lens[n++]=5;a(c,e.lens,0,32,X,0,e.work,{bits:5}),ve=!1}e.lencode=Y,e.lenbits=9,e.distcode=X,e.distbits=5}function be(e,n,r,i){var a,o=e.state;return o.window===null&&(o.wsize=1<<o.wbits,o.wnext=0,o.whave=0,o.window=new t.Buf8(o.wsize)),i>=o.wsize?(t.arraySet(o.window,n,r-o.wsize,o.wsize,0),o.wnext=0,o.whave=o.wsize):(a=o.wsize-o.wnext,a>i&&(a=i),t.arraySet(o.window,n,r-i,a,o.wnext),i-=a,i?(t.arraySet(o.window,n,r-i,i,0),o.wnext=i,o.whave=o.wsize):(o.wnext+=a,o.wnext===o.wsize&&(o.wnext=0),o.whave<o.wsize&&(o.whave+=a))),0}function Z(e,A){var j,M,I,L,H,U,W,G,K,ge,q,J,_e,ve,Y=0,X,Z,Q,xe,Se,Ce,$,we,Te=new t.Buf8(4),Ee,De,Oe=[16,17,18,0,8,7,9,6,10,5,11,4,12,3,13,2,14,1,15];if(!e||!e.state||!e.output||!e.input&&e.avail_in!==0)return h;j=e.state,j.mode===k&&(j.mode=ne),H=e.next_out,I=e.output,W=e.avail_out,L=e.next_in,M=e.input,U=e.avail_in,G=j.hold,K=j.bits,ge=U,q=W,we=f;inf_leave:for(;;)switch(j.mode){case b:if(j.wrap===0){j.mode=ne;break}for(;K<16;){if(U===0)break inf_leave;U--,G+=M[L++]<<K,K+=8}if(j.wrap&2&&G===35615){j.check=0,Te[0]=G&255,Te[1]=G>>>8&255,j.check=r(j.check,Te,2,0),G=0,K=0,j.mode=x;break}if(j.flags=0,j.head&&(j.head.done=!1),!(j.wrap&1)||(((G&255)<<8)+(G>>8))%31){e.msg=`incorrect header check`,j.mode=V;break}if((G&15)!==y){e.msg=`unknown compression method`,j.mode=V;break}if(G>>>=4,K-=4,$=(G&15)+8,j.wbits===0)j.wbits=$;else if($>j.wbits){e.msg=`invalid window size`,j.mode=V;break}j.dmax=1<<$,e.adler=j.check=1,j.mode=G&512?te:k,G=0,K=0;break;case x:for(;K<16;){if(U===0)break inf_leave;U--,G+=M[L++]<<K,K+=8}if(j.flags=G,(j.flags&255)!==y){e.msg=`unknown compression method`,j.mode=V;break}if(j.flags&57344){e.msg=`unknown header flags set`,j.mode=V;break}j.head&&(j.head.text=G>>8&1),j.flags&512&&(Te[0]=G&255,Te[1]=G>>>8&255,j.check=r(j.check,Te,2,0)),G=0,K=0,j.mode=S;case S:for(;K<32;){if(U===0)break inf_leave;U--,G+=M[L++]<<K,K+=8}j.head&&(j.head.time=G),j.flags&512&&(Te[0]=G&255,Te[1]=G>>>8&255,Te[2]=G>>>16&255,Te[3]=G>>>24&255,j.check=r(j.check,Te,4,0)),G=0,K=0,j.mode=C;case C:for(;K<16;){if(U===0)break inf_leave;U--,G+=M[L++]<<K,K+=8}j.head&&(j.head.xflags=G&255,j.head.os=G>>8),j.flags&512&&(Te[0]=G&255,Te[1]=G>>>8&255,j.check=r(j.check,Te,2,0)),G=0,K=0,j.mode=w;case w:if(j.flags&1024){for(;K<16;){if(U===0)break inf_leave;U--,G+=M[L++]<<K,K+=8}j.length=G,j.head&&(j.head.extra_len=G),j.flags&512&&(Te[0]=G&255,Te[1]=G>>>8&255,j.check=r(j.check,Te,2,0)),G=0,K=0}else j.head&&(j.head.extra=null);j.mode=T;case T:if(j.flags&1024&&(J=j.length,J>U&&(J=U),J&&(j.head&&($=j.head.extra_len-j.length,j.head.extra||(j.head.extra=Array(j.head.extra_len)),t.arraySet(j.head.extra,M,L,J,$)),j.flags&512&&(j.check=r(j.check,M,J,L)),U-=J,L+=J,j.length-=J),j.length))break inf_leave;j.length=0,j.mode=E;case E:if(j.flags&2048){if(U===0)break inf_leave;J=0;do $=M[L+J++],j.head&&$&&j.length<65536&&(j.head.name+=String.fromCharCode($));while($&&J<U);if(j.flags&512&&(j.check=r(j.check,M,J,L)),U-=J,L+=J,$)break inf_leave}else j.head&&(j.head.name=null);j.length=0,j.mode=D;case D:if(j.flags&4096){if(U===0)break inf_leave;J=0;do $=M[L+J++],j.head&&$&&j.length<65536&&(j.head.comment+=String.fromCharCode($));while($&&J<U);if(j.flags&512&&(j.check=r(j.check,M,J,L)),U-=J,L+=J,$)break inf_leave}else j.head&&(j.head.comment=null);j.mode=ee;case ee:if(j.flags&512){for(;K<16;){if(U===0)break inf_leave;U--,G+=M[L++]<<K,K+=8}if(G!==(j.check&65535)){e.msg=`header crc mismatch`,j.mode=V;break}G=0,K=0}j.head&&(j.head.hcrc=j.flags>>9&1,j.head.done=!0),e.adler=j.check=0,j.mode=k;break;case te:for(;K<32;){if(U===0)break inf_leave;U--,G+=M[L++]<<K,K+=8}e.adler=j.check=he(G),G=0,K=0,j.mode=O;case O:if(j.havedict===0)return e.next_out=H,e.avail_out=W,e.next_in=L,e.avail_in=U,j.hold=G,j.bits=K,m;e.adler=j.check=1,j.mode=k;case k:if(A===u||A===d)break inf_leave;case ne:if(j.last){G>>>=K&7,K-=K&7,j.mode=ue;break}for(;K<3;){if(U===0)break inf_leave;U--,G+=M[L++]<<K,K+=8}switch(j.last=G&1,G>>>=1,--K,G&3){case 0:j.mode=re;break;case 1:if(ye(j),j.mode=R,A===d){G>>>=2,K-=2;break inf_leave}break;case 2:j.mode=F;break;case 3:e.msg=`invalid block type`,j.mode=V}G>>>=2,K-=2;break;case re:for(G>>>=K&7,K-=K&7;K<32;){if(U===0)break inf_leave;U--,G+=M[L++]<<K,K+=8}if((G&65535)!=(G>>>16^65535)){e.msg=`invalid stored block lengths`,j.mode=V;break}if(j.length=G&65535,G=0,K=0,j.mode=N,A===d)break inf_leave;case N:j.mode=P;case P:if(J=j.length,J){if(J>U&&(J=U),J>W&&(J=W),J===0)break inf_leave;t.arraySet(I,M,L,J,H),U-=J,L+=J,W-=J,H+=J,j.length-=J;break}j.mode=k;break;case F:for(;K<14;){if(U===0)break inf_leave;U--,G+=M[L++]<<K,K+=8}if(j.nlen=(G&31)+257,G>>>=5,K-=5,j.ndist=(G&31)+1,G>>>=5,K-=5,j.ncode=(G&15)+4,G>>>=4,K-=4,j.nlen>286||j.ndist>30){e.msg=`too many length or distance symbols`,j.mode=V;break}j.have=0,j.mode=ie;case ie:for(;j.have<j.ncode;){for(;K<3;){if(U===0)break inf_leave;U--,G+=M[L++]<<K,K+=8}j.lens[Oe[j.have++]]=G&7,G>>>=3,K-=3}for(;j.have<19;)j.lens[Oe[j.have++]]=0;if(j.lencode=j.lendyn,j.lenbits=7,Ee={bits:j.lenbits},we=a(o,j.lens,0,19,j.lencode,0,j.work,Ee),j.lenbits=Ee.bits,we){e.msg=`invalid code lengths set`,j.mode=V;break}j.have=0,j.mode=ae;case ae:for(;j.have<j.nlen+j.ndist;){for(;Y=j.lencode[G&(1<<j.lenbits)-1],X=Y>>>24,Z=Y>>>16&255,Q=Y&65535,!(X<=K);){if(U===0)break inf_leave;U--,G+=M[L++]<<K,K+=8}if(Q<16)G>>>=X,K-=X,j.lens[j.have++]=Q;else{if(Q===16){for(De=X+2;K<De;){if(U===0)break inf_leave;U--,G+=M[L++]<<K,K+=8}if(G>>>=X,K-=X,j.have===0){e.msg=`invalid bit length repeat`,j.mode=V;break}$=j.lens[j.have-1],J=3+(G&3),G>>>=2,K-=2}else if(Q===17){for(De=X+3;K<De;){if(U===0)break inf_leave;U--,G+=M[L++]<<K,K+=8}G>>>=X,K-=X,$=0,J=3+(G&7),G>>>=3,K-=3}else{for(De=X+7;K<De;){if(U===0)break inf_leave;U--,G+=M[L++]<<K,K+=8}G>>>=X,K-=X,$=0,J=11+(G&127),G>>>=7,K-=7}if(j.have+J>j.nlen+j.ndist){e.msg=`invalid bit length repeat`,j.mode=V;break}for(;J--;)j.lens[j.have++]=$}}if(j.mode===V)break;if(j.lens[256]===0){e.msg=`invalid code -- missing end-of-block`,j.mode=V;break}if(j.lenbits=9,Ee={bits:j.lenbits},we=a(s,j.lens,0,j.nlen,j.lencode,0,j.work,Ee),j.lenbits=Ee.bits,we){e.msg=`invalid literal/lengths set`,j.mode=V;break}if(j.distbits=6,j.distcode=j.distdyn,Ee={bits:j.distbits},we=a(c,j.lens,j.nlen,j.ndist,j.distcode,0,j.work,Ee),j.distbits=Ee.bits,we){e.msg=`invalid distances set`,j.mode=V;break}if(j.mode=R,A===d)break inf_leave;case R:j.mode=z;case z:if(U>=6&&W>=258){e.next_out=H,e.avail_out=W,e.next_in=L,e.avail_in=U,j.hold=G,j.bits=K,i(e,q),H=e.next_out,I=e.output,W=e.avail_out,L=e.next_in,M=e.input,U=e.avail_in,G=j.hold,K=j.bits,j.mode===k&&(j.back=-1);break}for(j.back=0;Y=j.lencode[G&(1<<j.lenbits)-1],X=Y>>>24,Z=Y>>>16&255,Q=Y&65535,!(X<=K);){if(U===0)break inf_leave;U--,G+=M[L++]<<K,K+=8}if(Z&&!(Z&240)){for(xe=X,Se=Z,Ce=Q;Y=j.lencode[Ce+((G&(1<<xe+Se)-1)>>xe)],X=Y>>>24,Z=Y>>>16&255,Q=Y&65535,!(xe+X<=K);){if(U===0)break inf_leave;U--,G+=M[L++]<<K,K+=8}G>>>=xe,K-=xe,j.back+=xe}if(G>>>=X,K-=X,j.back+=X,j.length=Q,Z===0){j.mode=le;break}if(Z&32){j.back=-1,j.mode=k;break}if(Z&64){e.msg=`invalid literal/length code`,j.mode=V;break}j.extra=Z&15,j.mode=oe;case oe:if(j.extra){for(De=j.extra;K<De;){if(U===0)break inf_leave;U--,G+=M[L++]<<K,K+=8}j.length+=G&(1<<j.extra)-1,G>>>=j.extra,K-=j.extra,j.back+=j.extra}j.was=j.length,j.mode=se;case se:for(;Y=j.distcode[G&(1<<j.distbits)-1],X=Y>>>24,Z=Y>>>16&255,Q=Y&65535,!(X<=K);){if(U===0)break inf_leave;U--,G+=M[L++]<<K,K+=8}if(!(Z&240)){for(xe=X,Se=Z,Ce=Q;Y=j.distcode[Ce+((G&(1<<xe+Se)-1)>>xe)],X=Y>>>24,Z=Y>>>16&255,Q=Y&65535,!(xe+X<=K);){if(U===0)break inf_leave;U--,G+=M[L++]<<K,K+=8}G>>>=xe,K-=xe,j.back+=xe}if(G>>>=X,K-=X,j.back+=X,Z&64){e.msg=`invalid distance code`,j.mode=V;break}j.offset=Q,j.extra=Z&15,j.mode=B;case B:if(j.extra){for(De=j.extra;K<De;){if(U===0)break inf_leave;U--,G+=M[L++]<<K,K+=8}j.offset+=G&(1<<j.extra)-1,G>>>=j.extra,K-=j.extra,j.back+=j.extra}if(j.offset>j.dmax){e.msg=`invalid distance too far back`,j.mode=V;break}j.mode=ce;case ce:if(W===0)break inf_leave;if(J=q-W,j.offset>J){if(J=j.offset-J,J>j.whave&&j.sane){e.msg=`invalid distance too far back`,j.mode=V;break}J>j.wnext?(J-=j.wnext,_e=j.wsize-J):_e=j.wnext-J,J>j.length&&(J=j.length),ve=j.window}else ve=I,_e=H-j.offset,J=j.length;J>W&&(J=W),W-=J,j.length-=J;do I[H++]=ve[_e++];while(--J);j.length===0&&(j.mode=z);break;case le:if(W===0)break inf_leave;I[H++]=j.length,W--,j.mode=z;break;case ue:if(j.wrap){for(;K<32;){if(U===0)break inf_leave;U--,G|=M[L++]<<K,K+=8}if(q-=W,e.total_out+=q,j.total+=q,q&&(e.adler=j.check=j.flags?r(j.check,I,q,H-q):n(j.check,I,q,H-q)),q=W,(j.flags?G:he(G))!==j.check){e.msg=`incorrect data check`,j.mode=V;break}G=0,K=0}j.mode=de;case de:if(j.wrap&&j.flags){for(;K<32;){if(U===0)break inf_leave;U--,G+=M[L++]<<K,K+=8}if(G!==(j.total|0)){e.msg=`incorrect length check`,j.mode=V;break}G=0,K=0}j.mode=fe;case fe:we=p;break inf_leave;case V:we=g;break inf_leave;case pe:return _;case me:default:return h}return e.next_out=H,e.avail_out=W,e.next_in=L,e.avail_in=U,j.hold=G,j.bits=K,(j.wsize||q!==e.avail_out&&j.mode<V&&(j.mode<ue||A!==l))&&be(e,e.output,e.next_out,q-e.avail_out)?(j.mode=pe,_):(ge-=e.avail_in,q-=e.avail_out,e.total_in+=ge,e.total_out+=q,j.total+=q,j.wrap&&q&&(e.adler=j.check=j.flags?r(j.check,I,q,e.next_out-q):n(j.check,I,q,e.next_out-q)),e.data_type=j.bits+(j.last?64:0)+(j.mode===k?128:0)+(j.mode===R||j.mode===N?256:0),(ge===0&&q===0||A===l)&&we===f&&(we=v),we)}function Q(e){if(!e||!e.state)return h;var t=e.state;return t.window&&=null,e.state=null,f}function xe(e,t){var n;return!e||!e.state||(n=e.state,!(n.wrap&2))?h:(n.head=t,t.done=!1,f)}function Se(e,t){var r=t.length,i,a,o;return!e||!e.state||(i=e.state,i.wrap!==0&&i.mode!==O)?h:i.mode===O&&(a=1,a=n(a,t,r,0),a!==i.check)?g:(o=be(e,t,r,r),o?(i.mode=pe,_):(i.havedict=1,f))}e.inflateReset=ge,e.inflateReset2=q,e.inflateResetKeep=K,e.inflateInit=_e,e.inflateInit2=J,e.inflate=Z,e.inflateEnd=Q,e.inflateGetHeader=xe,e.inflateSetDictionary=Se,e.inflateInfo=`pako inflate (from Nodeca project)`})),R=/* @__PURE__ */ t(((e,t)=>{t.exports={Z_NO_FLUSH:0,Z_PARTIAL_FLUSH:1,Z_SYNC_FLUSH:2,Z_FULL_FLUSH:3,Z_FINISH:4,Z_BLOCK:5,Z_TREES:6,Z_OK:0,Z_STREAM_END:1,Z_NEED_DICT:2,Z_ERRNO:-1,Z_STREAM_ERROR:-2,Z_DATA_ERROR:-3,Z_BUF_ERROR:-5,Z_NO_COMPRESSION:0,Z_BEST_SPEED:1,Z_BEST_COMPRESSION:9,Z_DEFAULT_COMPRESSION:-1,Z_FILTERED:1,Z_HUFFMAN_ONLY:2,Z_RLE:3,Z_FIXED:4,Z_DEFAULT_STRATEGY:0,Z_BINARY:0,Z_TEXT:1,Z_UNKNOWN:2,Z_DEFLATED:8}})),z=/* @__PURE__ */ t(((e,t)=>{function n(){this.text=0,this.time=0,this.xflags=0,this.os=0,this.extra=null,this.extra_len=0,this.name=``,this.comment=``,this.hcrc=0,this.done=!1}t.exports=n})),oe=/* @__PURE__ */ t((e=>{var t=ae(),n=A(),r=P(),i=R(),a=re(),o=F(),s=z(),c=Object.prototype.toString;function l(e){if(!(this instanceof l))return new l(e);this.options=n.assign({chunkSize:16384,windowBits:0,to:``},e||{});var u=this.options;u.raw&&u.windowBits>=0&&u.windowBits<16&&(u.windowBits=-u.windowBits,u.windowBits===0&&(u.windowBits=-15)),u.windowBits>=0&&u.windowBits<16&&!(e&&e.windowBits)&&(u.windowBits+=32),u.windowBits>15&&u.windowBits<48&&(u.windowBits&15||(u.windowBits|=15)),this.err=0,this.msg=``,this.ended=!1,this.chunks=[],this.strm=new o,this.strm.avail_out=0;var d=t.inflateInit2(this.strm,u.windowBits);if(d!==i.Z_OK||(this.header=new s,t.inflateGetHeader(this.strm,this.header),u.dictionary&&(typeof u.dictionary==`string`?u.dictionary=r.string2buf(u.dictionary):c.call(u.dictionary)===`[object ArrayBuffer]`&&(u.dictionary=new Uint8Array(u.dictionary)),u.raw&&(d=t.inflateSetDictionary(this.strm,u.dictionary),d!==i.Z_OK))))throw Error(a[d])}l.prototype.push=function(e,a){var o=this.strm,s=this.options.chunkSize,l=this.options.dictionary,u,d,f,p,m,h=!1;if(this.ended)return!1;d=a===~~a?a:a===!0?i.Z_FINISH:i.Z_NO_FLUSH,o.input=typeof e==`string`?r.binstring2buf(e):c.call(e)===`[object ArrayBuffer]`?new Uint8Array(e):e,o.next_in=0,o.avail_in=o.input.length;do{if(o.avail_out===0&&(o.output=new n.Buf8(s),o.next_out=0,o.avail_out=s),u=t.inflate(o,i.Z_NO_FLUSH),u===i.Z_NEED_DICT&&l&&(u=t.inflateSetDictionary(this.strm,l)),u===i.Z_BUF_ERROR&&h===!0&&(u=i.Z_OK,h=!1),u!==i.Z_STREAM_END&&u!==i.Z_OK)return this.onEnd(u),this.ended=!0,!1;o.next_out&&(o.avail_out===0||u===i.Z_STREAM_END||o.avail_in===0&&(d===i.Z_FINISH||d===i.Z_SYNC_FLUSH))&&(this.options.to===`string`?(f=r.utf8border(o.output,o.next_out),p=o.next_out-f,m=r.buf2string(o.output,f),o.next_out=p,o.avail_out=s-p,p&&n.arraySet(o.output,o.output,f,p,0),this.onData(m)):this.onData(n.shrinkBuf(o.output,o.next_out))),o.avail_in===0&&o.avail_out===0&&(h=!0)}while((o.avail_in>0||o.avail_out===0)&&u!==i.Z_STREAM_END);return u===i.Z_STREAM_END&&(d=i.Z_FINISH),d===i.Z_FINISH?(u=t.inflateEnd(this.strm),this.onEnd(u),this.ended=!0,u===i.Z_OK):(d===i.Z_SYNC_FLUSH&&(this.onEnd(i.Z_OK),o.avail_out=0),!0)},l.prototype.onData=function(e){this.chunks.push(e)},l.prototype.onEnd=function(e){e===i.Z_OK&&(this.result=this.options.to===`string`?this.chunks.join(``):n.flattenChunks(this.chunks)),this.chunks=[],this.err=e,this.msg=this.strm.msg};function u(e,t){var n=new l(t);if(n.push(e,!0),n.err)throw n.msg||a[n.err];return n.result}function d(e,t){return t||={},t.raw=!0,u(e,t)}e.Inflate=l,e.inflate=u,e.inflateRaw=d,e.ungzip=u})),se=/* @__PURE__ */ i((/* @__PURE__ */ t(((e,t)=>{var n=A().assign,r=ie(),i=oe(),a=R(),o={};n(o,r,i,a),t.exports=o})))(),1),B=r();const ce=()=>`/tmp`,le=()=>({username:`navegador`}),ue=e=>decodeURIComponent(new URL(String(e)).pathname),de=e=>B.Buffer.from(se.default.gzip(e)),fe=e=>B.Buffer.from(se.default.ungzip(e));function V(e){let t=e.location();return t&&t!==`:memory:`?t:null}const pe=e=>e.replace(/[^A-Za-z0-9._-]+/g,`-`).replace(/^-+|-+$/g,``).slice(0,60)||`backup`;function me(e,t,n,r={}){let i=(/* @__PURE__ */ new Date()).toISOString().replace(/[-:.]/g,``),a=D(t,`apuracao-${pe(n)}-${i}.db`);for(let e=2;p(a)||p(`${a}.gz`);e++)a=D(t,`apuracao-${pe(n)}-${i}-${e}.db`);return e.exec(`VACUUM INTO '${a.replaceAll(`'`,`''`)}'`),r.compactar?H(a):a}function H(e){if(e.endsWith(`.gz`))return e;let t=`${e}.gz`,n=`${t}.tmp`;try{let r=f(e),i=de(r,{level:6});if(!fe(i).equals(r))throw Error(`o backup compactado não voltou igual ao original`);_(n,i),S(n,t)}catch(e){throw b(n,{force:!0}),e}return b(e,{force:!0}),t}function U(e,t){if(!e.endsWith(`.gz`))return t(e);let n=y(D(ce(),`apuracao-backup-`));try{let r=D(n,`backup.db`);return _(r,fe(f(e))),t(r)}finally{b(n,{recursive:!0,force:!0})}}function W(e){return U(e,e=>{let t=new a(e,{readOnly:!0});try{let e=t.prepare(`PRAGMA integrity_check`).all().map(e=>e.integrity_check),n=t.prepare(`PRAGMA user_version`).get().user_version;return{integro:e.length===1&&e[0]===`ok`,versaoEsquema:n,detalhe:e.join(`; `)}}finally{t.close()}})}function he(e){return p(e)?m(e).filter(e=>/^apuracao-.*\.db(\.gz)?$/.test(e)).map(t=>{let n=h(D(e,t));return{arquivo:D(e,t),tamanho:n.size,criadoEm:n.mtime.toISOString()}}).sort((e,t)=>t.criadoEm.localeCompare(e.criadoEm)):[]}const G=new TextEncoder,K=e=>typeof e==`string`?G.encode(e):e instanceof Uint8Array?e:new Uint8Array(e),ge=(e,t)=>e>>>t|e<<32-t,q=(e,t)=>e<<t|e>>>32-t,J=new Uint32Array([1116352408,1899447441,3049323471,3921009573,961987163,1508970993,2453635748,2870763221,3624381080,310598401,607225278,1426881987,1925078388,2162078206,2614888103,3248222580,3835390401,4022224774,264347078,604807628,770255983,1249150122,1555081692,1996064986,2554220882,2821834349,2952996808,3210313671,3336571891,3584528711,113926993,338241895,666307205,773529912,1294757372,1396182291,1695183700,1986661051,2177026350,2456956037,2730485921,2820302411,3259730800,3345764771,3516065817,3600352804,4094571909,275423344,430227734,506948616,659060556,883997877,958139571,1322822218,1537002063,1747873779,1955562222,2024104815,2227730452,2361852424,2428436474,2756734187,3204031479,3329325298]);function _e(e){let t=e.length,n=Math.ceil((t+9)/64)*64,r=new Uint8Array(n);r.set(e),r[t]=128;let i=new DataView(r.buffer);return i.setUint32(n-8,Math.floor(t/536870912)),i.setUint32(n-4,t*8>>>0),r}function ve(e){let t=_e(e),n=new DataView(t.buffer),r=/* @__PURE__ */ new Uint32Array(64),i=new Uint32Array([1779033703,3144134277,1013904242,2773480762,1359893119,2600822924,528734635,1541459225]);for(let e=0;e<t.length;e+=64){for(let t=0;t<16;t++)r[t]=n.getUint32(e+t*4);for(let e=16;e<64;e++){let t=ge(r[e-15],7)^ge(r[e-15],18)^r[e-15]>>>3,n=ge(r[e-2],17)^ge(r[e-2],19)^r[e-2]>>>10;r[e]=r[e-16]+t+r[e-7]+n>>>0}let[t,a,o,s,c,l,u,d]=i;for(let e=0;e<64;e++){let n=d+(ge(c,6)^ge(c,11)^ge(c,25))+(c&l^~c&u)+J[e]+r[e]>>>0,i=(ge(t,2)^ge(t,13)^ge(t,22))+(t&a^t&o^a&o)>>>0;d=u,u=l,l=c,c=s+n>>>0,s=o,o=a,a=t,t=n+i>>>0}i[0]+=t,i[1]+=a,i[2]+=o,i[3]+=s,i[4]+=c,i[5]+=l,i[6]+=u,i[7]+=d}let a=/* @__PURE__ */ new Uint8Array(32),o=new DataView(a.buffer);return i.forEach((e,t)=>o.setUint32(t*4,e)),a}function Y(e){let t=_e(e),n=new DataView(t.buffer),r=/* @__PURE__ */ new Uint32Array(80),i=new Uint32Array([1732584193,4023233417,2562383102,271733878,3285377520]);for(let e=0;e<t.length;e+=64){for(let t=0;t<16;t++)r[t]=n.getUint32(e+t*4);for(let e=16;e<80;e++)r[e]=q(r[e-3]^r[e-8]^r[e-14]^r[e-16],1);let[t,a,o,s,c]=i;for(let e=0;e<80;e++){let[n,i]=e<20?[a&o|~a&s,1518500249]:e<40?[a^o^s,1859775393]:e<60?[a&o|a&s|o&s,2400959708]:[a^o^s,3395469782],l=q(t,5)+n+c+i+r[e]>>>0;c=s,s=o,o=q(a,30)>>>0,a=t,t=l}i[0]+=t,i[1]+=a,i[2]+=o,i[3]+=s,i[4]+=c}let a=/* @__PURE__ */ new Uint8Array(20),o=new DataView(a.buffer);return i.forEach((e,t)=>o.setUint32(t*4,e)),a}function X(e){let t=[],n={update(e){return t.push(K(e)),n},digest(n){let r=t.reduce((e,t)=>e+t.length,0),i=new Uint8Array(r),a=0;for(let e of t)i.set(e,a),a+=e.length;return[...e===`sha1`?Y(i):e===`sha256`?ve(i):(()=>{throw Error(`hash ${e} não disponível`)})()].map(e=>e.toString(16).padStart(2,`0`)).join(``)}};return n}const ye=JSON.parse(f(new URL(`../package.json`,`file:///nucleo/src/versao.ts`),`utf8`)).version;let be=null;function Z(){if(be)return be;let e=ue(new URL(`./`,`file:///nucleo/src/versao.ts`)),t=[],n=e=>{for(let r of m(e)){let i=D(e,r);h(i).isDirectory()?n(i):/\.(ts|js)$/.test(r)&&!r.endsWith(`.d.ts`)&&t.push(i)}};n(e);let r=X(`sha256`);for(let n of t.sort())r.update(n.slice(e.length).replaceAll(`\\`,`/`)).update(`\0`).update(f(n)).update(`\0`);return be=r.digest(`hex`),be}const Q=e=>f(new URL(e,`file:///nucleo/src/db/migracoes.ts`),`utf8`);function xe(e){let t=e.prepare(`PRAGMA table_info(documento)`).all().map(e=>e.name);t.includes(`origem`)||e.exec(`ALTER TABLE documento ADD COLUMN origem TEXT NOT NULL DEFAULT 'xml' CHECK (origem IN ('xml', 'planilha-taxcel'))`),t.includes(`dados_origem`)||e.exec(`ALTER TABLE documento ADD COLUMN dados_origem TEXT`)}const Se=[{versao:1,nome:`esquema-inicial`,sql:Q(`./schema.sql`),depois:xe},{versao:2,nome:`dados-do-aplicativo`,sql:Q(`./migracoes/002-dados-do-aplicativo.sql`)},{versao:3,nome:`servicos-e-fretes`,sql:Q(`./migracoes/003-servicos-e-fretes.sql`)},{versao:4,nome:`conferencia-de-servicos`,sql:Q(`./migracoes/004-conferencia-de-servicos.sql`)},{versao:5,nome:`servicos-no-credito-e-apuracao`,sql:Q(`./migracoes/005-servicos-no-credito-e-apuracao.sql`)},{versao:6,nome:`pdf-das-notas`,sql:Q(`./migracoes/006-pdf-das-notas.sql`)},{versao:7,nome:`pdf-varias-notas`,sql:Q(`./migracoes/007-pdf-varias-notas.sql`)},{versao:8,nome:`prenota`,sql:Q(`./migracoes/008-prenota.sql`)},{versao:9,nome:`andamento-das-divergencias`,sql:Q(`./migracoes/009-andamento-das-divergencias.sql`)},{versao:10,nome:`apuracao-declarada`,sql:Q(`./migracoes/010-apuracao-declarada.sql`)},{versao:11,nome:`pdf-sem-extrato`,sql:Q(`./migracoes/011-pdf-sem-extrato.sql`)},{versao:12,nome:`padrao-cfop`,sql:Q(`./migracoes/012-padrao-cfop.sql`)},{versao:13,nome:`sped`,sql:Q(`./migracoes/013-sped.sql`)},{versao:14,nome:`avaliacao-assistente`,sql:Q(`./migracoes/014-avaliacao-assistente.sql`)},{versao:15,nome:`biblioteca-validacao`,sql:Q(`./migracoes/015-biblioteca-validacao.sql`)}],Ce=Se.at(-1).versao;var $=class extends Error{versaoDoBanco;versaoSuportada;constructor(e,t){super(`Este banco de dados foi criado por uma versão mais nova do programa (esquema ${e}; esta versão entende até o ${t}). Atualize o programa para abri-lo. O banco não foi alterado.`),this.name=`ErroBancoMaisNovo`,this.versaoDoBanco=e,this.versaoSuportada=t}};const we=e=>e.prepare(`PRAGMA user_version`).get().user_version,Te=e=>e.prepare(`SELECT count(*) n FROM sqlite_master WHERE type = 'table' AND name NOT LIKE 'sqlite_%'`).get().n>0;function Ee(e,t=Se){let n=t.at(-1).versao,r=we(e);if(r>n)throw new $(r,n);return{atual:r,alvo:n,pendentes:t.filter(e=>e.versao>r)}}function De(e,t,n={}){if(t.length!==0){e.exec(`CREATE TABLE IF NOT EXISTS migracao (versao INTEGER PRIMARY KEY, nome TEXT NOT NULL, aplicada_em TEXT NOT NULL, versao_app TEXT NOT NULL, sha256 TEXT NOT NULL)`);for(let r of t){e.exec(`BEGIN`);try{e.exec(r.sql),r.depois?.(e),e.prepare(`INSERT INTO migracao (versao, nome, aplicada_em, versao_app, sha256) VALUES (?,?,?,?,?)`).run(r.versao,r.nome,(/* @__PURE__ */ new Date()).toISOString(),ye,X(`sha256`).update(r.sql).digest(`hex`)),e.exec(`PRAGMA user_version = ${r.versao}`),e.exec(`COMMIT`)}catch(t){try{e.exec(`ROLLBACK`)}catch{}throw Error(`Falha ao atualizar o banco para o esquema ${r.versao} (${r.nome}): ${t.message}. O banco foi mantido na versão anterior${n.backup?`; cópia de segurança em ${n.backup}`:``}.`)}}}}var Oe=/* @__PURE__ */ e({abrirBanco:()=>ke,transacao:()=>Ae});function ke(e,t={}){let n=e!==`:memory:`;n&&O(e);let r=new a(e);try{let i=Ee(r),a=n&&i.pendentes.length>0&&Te(r)?me(r,t.pastaBackup??D(O(e),`backups`),`antes-do-esquema-${i.alvo}`):null;r.exec(`PRAGMA foreign_keys = ON`),n&&r.exec(`PRAGMA journal_mode = WAL`),De(r,i.pendentes,{backup:a})}catch(e){throw r.close(),e}return r}function Ae(e,t){e.exec(`BEGIN`);try{let n=t();return e.exec(`COMMIT`),n}catch(t){throw e.exec(`ROLLBACK`),t}}export{b as A,ee as C,y as D,v as E,w as M,_ as N,f as O,k as S,p as T,ce as _,we as a,O as b,X as c,me as d,he as f,de as g,fe as h,Ce as i,h as j,m as k,V as l,ue as m,Oe as n,ye as o,W as p,Ae as r,Z as s,ke as t,H as u,le as v,x as w,D as x,te as y};
+`})],o=/* @__PURE__ */ new Map;for(let e of a)for(let[t,n]of Object.entries(e))o.set(`/nucleo/`+t.split(`/packages/nucleo/`)[1],n);function s(e){let t=e instanceof URL?decodeURIComponent(e.pathname):String(e);t=t.replace(/\\/g,`/`);let n=t.indexOf(`/nucleo/`);return n>=0?t.slice(n):t}const c=/* @__PURE__ */ new Map,l=e=>typeof e==`string`?new TextEncoder().encode(e):e instanceof Uint8Array?e:new Uint8Array(e);let u=0;function d(e,t){let n=c.get(s(e));if(n)return typeof t==`string`||t&&typeof t==`object`&&`encoding`in t?new TextDecoder().decode(n):n;let r=o.get(s(e));if(r===void 0)throw Error(`arquivo não disponível no navegador: ${String(e)}`);return r}function f(e){if(n(String(e instanceof URL?e.pathname:e)))return!0;let t=s(e);return c.has(t)?!0:o.has(t)||[...o.keys()].some(e=>e.startsWith(t.replace(/\/$/,``)+`/`))}function p(e){let t=s(e).replace(/\/$/,``)+`/`;return[...new Set([...o.keys()].filter(e=>e.startsWith(t)).map(e=>e.slice(t.length).split(`/`)[0]))]}function m(e){let t=s(e),n=o.has(t);if(!n&&!f(t))throw Error(`não existe: ${t}`);return{isFile:()=>n,isDirectory:()=>!n,size:n?o.get(t).length:0,mtimeMs:0,mtime:/* @__PURE__ */ new Date(0)}}const h=e=>()=>{throw Error(`${e}: não disponível no navegador`)};function g(e,t){c.set(s(e),l(t))}const _=()=>void 0;function ee(e){return`${e}${++u}`}function v(e){let t=s(e);for(let e of[...c.keys()])(e===t||e.startsWith(t+`/`))&&c.delete(e)}const y=h(`copiar arquivo`),b=h(`renomear arquivo`),x={readFile:async(e,t)=>d(e,t),writeFile:async(e,t)=>g(e,t)};x.readFile;const S=x.writeFile,C=e=>e.replace(/\\/g,`/`);function w(e){let t=C(e).startsWith(`/`),n=[];for(let t of C(e).split(`/`))t&&t!==`.`&&(t===`..`?n.pop():n.push(t));return(t?`/`:``)+n.join(`/`)}const T=(...e)=>w(e.filter(Boolean).join(`/`)),te=(...e)=>w(`/`+e.filter(Boolean).join(`/`)),ne=(e,t)=>{let n=C(e).split(`/`).filter(Boolean).pop()??``;return t&&n.endsWith(t)?n.slice(0,-t.length):n},re=e=>{let t=C(e).split(`/`);return t.pop(),t.join(`/`)||`/`},E=(e,t)=>{let n=w(e).split(`/`),r=w(t).split(`/`);for(;n.length&&r.length&&n[0]===r[0];)n.shift(),r.shift();return[...n.map(()=>`..`),...r].join(`/`)};var ie=/* @__PURE__ */ t((e=>{var t=typeof Uint8Array<`u`&&typeof Uint16Array<`u`&&typeof Int32Array<`u`;function n(e,t){return Object.prototype.hasOwnProperty.call(e,t)}e.assign=function(e){for(var t=Array.prototype.slice.call(arguments,1);t.length;){var r=t.shift();if(r){if(typeof r!=`object`)throw TypeError(r+`must be non-object`);for(var i in r)n(r,i)&&(e[i]=r[i])}}return e},e.shrinkBuf=function(e,t){return e.length===t?e:e.subarray?e.subarray(0,t):(e.length=t,e)};var r={arraySet:function(e,t,n,r,i){if(t.subarray&&e.subarray)e.set(t.subarray(n,n+r),i);else for(var a=0;a<r;a++)e[i+a]=t[n+a]},flattenChunks:function(e){var t,n,r=0,i,a,o;for(t=0,n=e.length;t<n;t++)r+=e[t].length;for(o=new Uint8Array(r),i=0,t=0,n=e.length;t<n;t++)a=e[t],o.set(a,i),i+=a.length;return o}},i={arraySet:function(e,t,n,r,i){for(var a=0;a<r;a++)e[i+a]=t[n+a]},flattenChunks:function(e){return[].concat.apply([],e)}};e.setTyped=function(t){t?(e.Buf8=Uint8Array,e.Buf16=Uint16Array,e.Buf32=Int32Array,e.assign(e,r)):(e.Buf8=Array,e.Buf16=Array,e.Buf32=Array,e.assign(e,i))},e.setTyped(t)})),ae=/* @__PURE__ */ t((e=>{var t=ie(),n=4,r=0,i=1,a=2;function o(e){for(var t=e.length;--t>=0;)e[t]=0}var s=0,c=1,l=2,u=3,d=258,f=29,p=256,m=p+1+f,h=30,g=19,_=2*m+1,ee=15,v=16,y=7,b=256,x=16,S=17,C=18,w=[0,0,0,0,0,0,0,0,1,1,1,1,2,2,2,2,3,3,3,3,4,4,4,4,5,5,5,5,0],T=[0,0,0,0,1,1,2,2,3,3,4,4,5,5,6,6,7,7,8,8,9,9,10,10,11,11,12,12,13,13],te=[0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,2,3,7],ne=[16,17,18,0,8,7,9,6,10,5,11,4,12,3,13,2,14,1,15],re=512,E=Array((m+2)*2);o(E);var ae=Array(h*2);o(ae);var D=Array(re);o(D);var O=Array(d-u+1);o(O);var oe=Array(f);o(oe);var se=Array(h);o(se);function k(e,t,n,r,i){this.static_tree=e,this.extra_bits=t,this.extra_base=n,this.elems=r,this.max_length=i,this.has_stree=e&&e.length}var A,j,ce;function M(e,t){this.dyn_tree=e,this.max_code=0,this.stat_desc=t}function le(e){return e<256?D[e]:D[256+(e>>>7)]}function ue(e,t){e.pending_buf[e.pending++]=t&255,e.pending_buf[e.pending++]=t>>>8&255}function N(e,t,n){e.bi_valid>v-n?(e.bi_buf|=t<<e.bi_valid&65535,ue(e,e.bi_buf),e.bi_buf=t>>v-e.bi_valid,e.bi_valid+=n-v):(e.bi_buf|=t<<e.bi_valid&65535,e.bi_valid+=n)}function de(e,t,n){N(e,n[t*2],n[t*2+1])}function fe(e,t){var n=0;do n|=e&1,e>>>=1,n<<=1;while(--t>0);return n>>>1}function pe(e){e.bi_valid===16?(ue(e,e.bi_buf),e.bi_buf=0,e.bi_valid=0):e.bi_valid>=8&&(e.pending_buf[e.pending++]=e.bi_buf&255,e.bi_buf>>=8,e.bi_valid-=8)}function P(e,t){var n=t.dyn_tree,r=t.max_code,i=t.stat_desc.static_tree,a=t.stat_desc.has_stree,o=t.stat_desc.extra_bits,s=t.stat_desc.extra_base,c=t.stat_desc.max_length,l,u,d,f,p,m,h=0;for(f=0;f<=ee;f++)e.bl_count[f]=0;for(n[e.heap[e.heap_max]*2+1]=0,l=e.heap_max+1;l<_;l++)u=e.heap[l],f=n[n[u*2+1]*2+1]+1,f>c&&(f=c,h++),n[u*2+1]=f,u>r||(e.bl_count[f]++,p=0,u>=s&&(p=o[u-s]),m=n[u*2],e.opt_len+=m*(f+p),a&&(e.static_len+=m*(i[u*2+1]+p)));if(h!==0){do{for(f=c-1;e.bl_count[f]===0;)f--;e.bl_count[f]--,e.bl_count[f+1]+=2,e.bl_count[c]--,h-=2}while(h>0);for(f=c;f!==0;f--)for(u=e.bl_count[f];u!==0;)d=e.heap[--l],d>r||(n[d*2+1]!==f&&(e.opt_len+=(f-n[d*2+1])*n[d*2],n[d*2+1]=f),u--)}}function me(e,t,n){for(var r=Array(ee+1),i=0,a=1,o;a<=ee;a++)r[a]=i=i+n[a-1]<<1;for(o=0;o<=t;o++){var s=e[o*2+1];s!==0&&(e[o*2]=fe(r[s]++,s))}}function he(){var e,t,n,r,i,a=Array(ee+1);for(n=0,r=0;r<f-1;r++)for(oe[r]=n,e=0;e<1<<w[r];e++)O[n++]=r;for(O[n-1]=r,i=0,r=0;r<16;r++)for(se[r]=i,e=0;e<1<<T[r];e++)D[i++]=r;for(i>>=7;r<h;r++)for(se[r]=i<<7,e=0;e<1<<T[r]-7;e++)D[256+i++]=r;for(t=0;t<=ee;t++)a[t]=0;for(e=0;e<=143;)E[e*2+1]=8,e++,a[8]++;for(;e<=255;)E[e*2+1]=9,e++,a[9]++;for(;e<=279;)E[e*2+1]=7,e++,a[7]++;for(;e<=287;)E[e*2+1]=8,e++,a[8]++;for(me(E,m+1,a),e=0;e<h;e++)ae[e*2+1]=5,ae[e*2]=fe(e,5);A=new k(E,w,p+1,m,ee),j=new k(ae,T,0,h,ee),ce=new k([],te,0,g,y)}function ge(e){for(var t=0;t<m;t++)e.dyn_ltree[t*2]=0;for(t=0;t<h;t++)e.dyn_dtree[t*2]=0;for(t=0;t<g;t++)e.bl_tree[t*2]=0;e.dyn_ltree[b*2]=1,e.opt_len=e.static_len=0,e.last_lit=e.matches=0}function _e(e){e.bi_valid>8?ue(e,e.bi_buf):e.bi_valid>0&&(e.pending_buf[e.pending++]=e.bi_buf),e.bi_buf=0,e.bi_valid=0}function ve(e,n,r,i){_e(e),i&&(ue(e,r),ue(e,~r)),t.arraySet(e.pending_buf,e.window,n,r,e.pending),e.pending+=r}function F(e,t,n,r){var i=t*2,a=n*2;return e[i]<e[a]||e[i]===e[a]&&r[t]<=r[n]}function I(e,t,n){for(var r=e.heap[n],i=n<<1;i<=e.heap_len&&(i<e.heap_len&&F(t,e.heap[i+1],e.heap[i],e.depth)&&i++,!F(t,r,e.heap[i],e.depth));)e.heap[n]=e.heap[i],n=i,i<<=1;e.heap[n]=r}function ye(e,t,n){var r,i,a=0,o,s;if(e.last_lit!==0)do r=e.pending_buf[e.d_buf+a*2]<<8|e.pending_buf[e.d_buf+a*2+1],i=e.pending_buf[e.l_buf+a],a++,r===0?de(e,i,t):(o=O[i],de(e,o+p+1,t),s=w[o],s!==0&&(i-=oe[o],N(e,i,s)),r--,o=le(r),de(e,o,n),s=T[o],s!==0&&(r-=se[o],N(e,r,s)));while(a<e.last_lit);de(e,b,t)}function L(e,t){var n=t.dyn_tree,r=t.stat_desc.static_tree,i=t.stat_desc.has_stree,a=t.stat_desc.elems,o,s,c=-1,l;for(e.heap_len=0,e.heap_max=_,o=0;o<a;o++)n[o*2]===0?n[o*2+1]=0:(e.heap[++e.heap_len]=c=o,e.depth[o]=0);for(;e.heap_len<2;)l=e.heap[++e.heap_len]=c<2?++c:0,n[l*2]=1,e.depth[l]=0,e.opt_len--,i&&(e.static_len-=r[l*2+1]);for(t.max_code=c,o=e.heap_len>>1;o>=1;o--)I(e,n,o);l=a;do o=e.heap[1],e.heap[1]=e.heap[e.heap_len--],I(e,n,1),s=e.heap[1],e.heap[--e.heap_max]=o,e.heap[--e.heap_max]=s,n[l*2]=n[o*2]+n[s*2],e.depth[l]=(e.depth[o]>=e.depth[s]?e.depth[o]:e.depth[s])+1,n[o*2+1]=n[s*2+1]=l,e.heap[1]=l++,I(e,n,1);while(e.heap_len>=2);e.heap[--e.heap_max]=e.heap[1],P(e,t),me(n,c,e.bl_count)}function R(e,t,n){var r,i=-1,a,o=t[1],s=0,c=7,l=4;for(o===0&&(c=138,l=3),t[(n+1)*2+1]=65535,r=0;r<=n;r++)a=o,o=t[(r+1)*2+1],++s<c&&a===o||(s<l?e.bl_tree[a*2]+=s:a===0?s<=10?e.bl_tree[S*2]++:e.bl_tree[C*2]++:(a!==i&&e.bl_tree[a*2]++,e.bl_tree[x*2]++),s=0,i=a,o===0?(c=138,l=3):a===o?(c=6,l=3):(c=7,l=4))}function z(e,t,n){var r,i=-1,a,o=t[1],s=0,c=7,l=4;for(o===0&&(c=138,l=3),r=0;r<=n;r++)if(a=o,o=t[(r+1)*2+1],!(++s<c&&a===o)){if(s<l)do de(e,a,e.bl_tree);while(--s!==0);else a===0?s<=10?(de(e,S,e.bl_tree),N(e,s-3,3)):(de(e,C,e.bl_tree),N(e,s-11,7)):(a!==i&&(de(e,a,e.bl_tree),s--),de(e,x,e.bl_tree),N(e,s-3,2));s=0,i=a,o===0?(c=138,l=3):a===o?(c=6,l=3):(c=7,l=4)}}function be(e){var t;for(R(e,e.dyn_ltree,e.l_desc.max_code),R(e,e.dyn_dtree,e.d_desc.max_code),L(e,e.bl_desc),t=g-1;t>=3&&e.bl_tree[ne[t]*2+1]===0;t--);return e.opt_len+=3*(t+1)+5+5+4,t}function B(e,t,n,r){var i;for(N(e,t-257,5),N(e,n-1,5),N(e,r-4,4),i=0;i<r;i++)N(e,e.bl_tree[ne[i]*2+1],3);z(e,e.dyn_ltree,t-1),z(e,e.dyn_dtree,n-1)}function V(e){for(var t=4093624447,n=0;n<=31;n++,t>>>=1)if(t&1&&e.dyn_ltree[n*2]!==0)return r;if(e.dyn_ltree[18]!==0||e.dyn_ltree[20]!==0||e.dyn_ltree[26]!==0)return i;for(n=32;n<p;n++)if(e.dyn_ltree[n*2]!==0)return i;return r}var xe=!1;function H(e){xe||=(he(),!0),e.l_desc=new M(e.dyn_ltree,A),e.d_desc=new M(e.dyn_dtree,j),e.bl_desc=new M(e.bl_tree,ce),e.bi_buf=0,e.bi_valid=0,ge(e)}function U(e,t,n,r){N(e,(s<<1)+ +!!r,3),ve(e,t,n,!0)}function Se(e){N(e,c<<1,3),de(e,b,E),pe(e)}function Ce(e,t,r,i){var o,s,u=0;e.level>0?(e.strm.data_type===a&&(e.strm.data_type=V(e)),L(e,e.l_desc),L(e,e.d_desc),u=be(e),o=e.opt_len+3+7>>>3,s=e.static_len+3+7>>>3,s<=o&&(o=s)):o=s=r+5,r+4<=o&&t!==-1?U(e,t,r,i):e.strategy===n||s===o?(N(e,(c<<1)+ +!!i,3),ye(e,E,ae)):(N(e,(l<<1)+ +!!i,3),B(e,e.l_desc.max_code+1,e.d_desc.max_code+1,u+1),ye(e,e.dyn_ltree,e.dyn_dtree)),ge(e),i&&_e(e)}function W(e,t,n){return e.pending_buf[e.d_buf+e.last_lit*2]=t>>>8&255,e.pending_buf[e.d_buf+e.last_lit*2+1]=t&255,e.pending_buf[e.l_buf+e.last_lit]=n&255,e.last_lit++,t===0?e.dyn_ltree[n*2]++:(e.matches++,t--,e.dyn_ltree[(O[n]+p+1)*2]++,e.dyn_dtree[le(t)*2]++),e.last_lit===e.lit_bufsize-1}e._tr_init=H,e._tr_stored_block=U,e._tr_flush_block=Ce,e._tr_tally=W,e._tr_align=Se})),D=/* @__PURE__ */ t(((e,t)=>{function n(e,t,n,r){for(var i=e&65535,a=e>>>16&65535,o=0;n!==0;){o=n>2e3?2e3:n,n-=o;do i=i+t[r++]|0,a=a+i|0;while(--o);i%=65521,a%=65521}return i|a<<16}t.exports=n})),O=/* @__PURE__ */ t(((e,t)=>{function n(){for(var e,t=[],n=0;n<256;n++){e=n;for(var r=0;r<8;r++)e=e&1?3988292384^e>>>1:e>>>1;t[n]=e}return t}var r=n();function i(e,t,n,i){var a=r,o=i+n;e^=-1;for(var s=i;s<o;s++)e=e>>>8^a[(e^t[s])&255];return e^-1}t.exports=i})),oe=/* @__PURE__ */ t(((e,t)=>{t.exports={2:`need dictionary`,1:`stream end`,0:``,"-1":`file error`,"-2":`stream error`,"-3":`data error`,"-4":`insufficient memory`,"-5":`buffer error`,"-6":`incompatible version`}})),se=/* @__PURE__ */ t((e=>{var t=ie(),n=ae(),r=D(),i=O(),a=oe(),o=0,s=1,c=3,l=4,u=5,d=0,f=1,p=-2,m=-3,h=-5,g=-1,_=1,ee=2,v=3,y=4,b=0,x=2,S=8,C=9,w=15,T=8,te=286,ne=30,re=19,E=2*te+1,se=15,k=3,A=258,j=A+k+1,ce=32,M=42,le=69,ue=73,N=91,de=103,fe=113,pe=666,P=1,me=2,he=3,ge=4,_e=3;function ve(e,t){return e.msg=a[t],t}function F(e){return(e<<1)-(e>4?9:0)}function I(e){for(var t=e.length;--t>=0;)e[t]=0}function ye(e){var n=e.state,r=n.pending;r>e.avail_out&&(r=e.avail_out),r!==0&&(t.arraySet(e.output,n.pending_buf,n.pending_out,r,e.next_out),e.next_out+=r,n.pending_out+=r,e.total_out+=r,e.avail_out-=r,n.pending-=r,n.pending===0&&(n.pending_out=0))}function L(e,t){n._tr_flush_block(e,e.block_start>=0?e.block_start:-1,e.strstart-e.block_start,t),e.block_start=e.strstart,ye(e.strm)}function R(e,t){e.pending_buf[e.pending++]=t}function z(e,t){e.pending_buf[e.pending++]=t>>>8&255,e.pending_buf[e.pending++]=t&255}function be(e,n,a,o){var s=e.avail_in;return s>o&&(s=o),s===0?0:(e.avail_in-=s,t.arraySet(n,e.input,e.next_in,s,a),e.state.wrap===1?e.adler=r(e.adler,n,s,a):e.state.wrap===2&&(e.adler=i(e.adler,n,s,a)),e.next_in+=s,e.total_in+=s,s)}function B(e,t){var n=e.max_chain_length,r=e.strstart,i,a,o=e.prev_length,s=e.nice_match,c=e.strstart>e.w_size-j?e.strstart-(e.w_size-j):0,l=e.window,u=e.w_mask,d=e.prev,f=e.strstart+A,p=l[r+o-1],m=l[r+o];e.prev_length>=e.good_match&&(n>>=2),s>e.lookahead&&(s=e.lookahead);do if(i=t,l[i+o]===m&&l[i+o-1]===p&&l[i]===l[r]&&l[++i]===l[r+1]){r+=2,i++;do;while(l[++r]===l[++i]&&l[++r]===l[++i]&&l[++r]===l[++i]&&l[++r]===l[++i]&&l[++r]===l[++i]&&l[++r]===l[++i]&&l[++r]===l[++i]&&l[++r]===l[++i]&&r<f);if(a=A-(f-r),r=f-A,a>o){if(e.match_start=t,o=a,a>=s)break;p=l[r+o-1],m=l[r+o]}}while((t=d[t&u])>c&&--n!==0);return o<=e.lookahead?o:e.lookahead}function V(e){var n=e.w_size,r,i,a,o,s;do{if(o=e.window_size-e.lookahead-e.strstart,e.strstart>=n+(n-j)){t.arraySet(e.window,e.window,n,n,0),e.match_start-=n,e.strstart-=n,e.block_start-=n,i=e.hash_size,r=i;do a=e.head[--r],e.head[r]=a>=n?a-n:0;while(--i);i=n,r=i;do a=e.prev[--r],e.prev[r]=a>=n?a-n:0;while(--i);o+=n}if(e.strm.avail_in===0)break;if(i=be(e.strm,e.window,e.strstart+e.lookahead,o),e.lookahead+=i,e.lookahead+e.insert>=k)for(s=e.strstart-e.insert,e.ins_h=e.window[s],e.ins_h=(e.ins_h<<e.hash_shift^e.window[s+1])&e.hash_mask;e.insert&&(e.ins_h=(e.ins_h<<e.hash_shift^e.window[s+k-1])&e.hash_mask,e.prev[s&e.w_mask]=e.head[e.ins_h],e.head[e.ins_h]=s,s++,e.insert--,!(e.lookahead+e.insert<k)););}while(e.lookahead<j&&e.strm.avail_in!==0)}function xe(e,t){var n=65535;for(n>e.pending_buf_size-5&&(n=e.pending_buf_size-5);;){if(e.lookahead<=1){if(V(e),e.lookahead===0&&t===o)return P;if(e.lookahead===0)break}e.strstart+=e.lookahead,e.lookahead=0;var r=e.block_start+n;if((e.strstart===0||e.strstart>=r)&&(e.lookahead=e.strstart-r,e.strstart=r,L(e,!1),e.strm.avail_out===0)||e.strstart-e.block_start>=e.w_size-j&&(L(e,!1),e.strm.avail_out===0))return P}return e.insert=0,t===l?(L(e,!0),e.strm.avail_out===0?he:ge):(e.strstart>e.block_start&&(L(e,!1),e.strm.avail_out),P)}function H(e,t){for(var r,i;;){if(e.lookahead<j){if(V(e),e.lookahead<j&&t===o)return P;if(e.lookahead===0)break}if(r=0,e.lookahead>=k&&(e.ins_h=(e.ins_h<<e.hash_shift^e.window[e.strstart+k-1])&e.hash_mask,r=e.prev[e.strstart&e.w_mask]=e.head[e.ins_h],e.head[e.ins_h]=e.strstart),r!==0&&e.strstart-r<=e.w_size-j&&(e.match_length=B(e,r)),e.match_length>=k){if(i=n._tr_tally(e,e.strstart-e.match_start,e.match_length-k),e.lookahead-=e.match_length,e.match_length<=e.max_lazy_match&&e.lookahead>=k){e.match_length--;do e.strstart++,e.ins_h=(e.ins_h<<e.hash_shift^e.window[e.strstart+k-1])&e.hash_mask,r=e.prev[e.strstart&e.w_mask]=e.head[e.ins_h],e.head[e.ins_h]=e.strstart;while(--e.match_length!==0);e.strstart++}else e.strstart+=e.match_length,e.match_length=0,e.ins_h=e.window[e.strstart],e.ins_h=(e.ins_h<<e.hash_shift^e.window[e.strstart+1])&e.hash_mask}else i=n._tr_tally(e,0,e.window[e.strstart]),e.lookahead--,e.strstart++;if(i&&(L(e,!1),e.strm.avail_out===0))return P}return e.insert=e.strstart<k-1?e.strstart:k-1,t===l?(L(e,!0),e.strm.avail_out===0?he:ge):e.last_lit&&(L(e,!1),e.strm.avail_out===0)?P:me}function U(e,t){for(var r,i,a;;){if(e.lookahead<j){if(V(e),e.lookahead<j&&t===o)return P;if(e.lookahead===0)break}if(r=0,e.lookahead>=k&&(e.ins_h=(e.ins_h<<e.hash_shift^e.window[e.strstart+k-1])&e.hash_mask,r=e.prev[e.strstart&e.w_mask]=e.head[e.ins_h],e.head[e.ins_h]=e.strstart),e.prev_length=e.match_length,e.prev_match=e.match_start,e.match_length=k-1,r!==0&&e.prev_length<e.max_lazy_match&&e.strstart-r<=e.w_size-j&&(e.match_length=B(e,r),e.match_length<=5&&(e.strategy===_||e.match_length===k&&e.strstart-e.match_start>4096)&&(e.match_length=k-1)),e.prev_length>=k&&e.match_length<=e.prev_length){a=e.strstart+e.lookahead-k,i=n._tr_tally(e,e.strstart-1-e.prev_match,e.prev_length-k),e.lookahead-=e.prev_length-1,e.prev_length-=2;do++e.strstart<=a&&(e.ins_h=(e.ins_h<<e.hash_shift^e.window[e.strstart+k-1])&e.hash_mask,r=e.prev[e.strstart&e.w_mask]=e.head[e.ins_h],e.head[e.ins_h]=e.strstart);while(--e.prev_length!==0);if(e.match_available=0,e.match_length=k-1,e.strstart++,i&&(L(e,!1),e.strm.avail_out===0))return P}else if(e.match_available){if(i=n._tr_tally(e,0,e.window[e.strstart-1]),i&&L(e,!1),e.strstart++,e.lookahead--,e.strm.avail_out===0)return P}else e.match_available=1,e.strstart++,e.lookahead--}return e.match_available&&=(i=n._tr_tally(e,0,e.window[e.strstart-1]),0),e.insert=e.strstart<k-1?e.strstart:k-1,t===l?(L(e,!0),e.strm.avail_out===0?he:ge):e.last_lit&&(L(e,!1),e.strm.avail_out===0)?P:me}function Se(e,t){for(var r,i,a,s,c=e.window;;){if(e.lookahead<=A){if(V(e),e.lookahead<=A&&t===o)return P;if(e.lookahead===0)break}if(e.match_length=0,e.lookahead>=k&&e.strstart>0&&(a=e.strstart-1,i=c[a],i===c[++a]&&i===c[++a]&&i===c[++a])){s=e.strstart+A;do;while(i===c[++a]&&i===c[++a]&&i===c[++a]&&i===c[++a]&&i===c[++a]&&i===c[++a]&&i===c[++a]&&i===c[++a]&&a<s);e.match_length=A-(s-a),e.match_length>e.lookahead&&(e.match_length=e.lookahead)}if(e.match_length>=k?(r=n._tr_tally(e,1,e.match_length-k),e.lookahead-=e.match_length,e.strstart+=e.match_length,e.match_length=0):(r=n._tr_tally(e,0,e.window[e.strstart]),e.lookahead--,e.strstart++),r&&(L(e,!1),e.strm.avail_out===0))return P}return e.insert=0,t===l?(L(e,!0),e.strm.avail_out===0?he:ge):e.last_lit&&(L(e,!1),e.strm.avail_out===0)?P:me}function Ce(e,t){for(var r;;){if(e.lookahead===0&&(V(e),e.lookahead===0)){if(t===o)return P;break}if(e.match_length=0,r=n._tr_tally(e,0,e.window[e.strstart]),e.lookahead--,e.strstart++,r&&(L(e,!1),e.strm.avail_out===0))return P}return e.insert=0,t===l?(L(e,!0),e.strm.avail_out===0?he:ge):e.last_lit&&(L(e,!1),e.strm.avail_out===0)?P:me}function W(e,t,n,r,i){this.good_length=e,this.max_lazy=t,this.nice_length=n,this.max_chain=r,this.func=i}var G=[new W(0,0,0,0,xe),new W(4,4,8,4,H),new W(4,5,16,8,H),new W(4,6,32,32,H),new W(4,4,16,16,U),new W(8,16,32,32,U),new W(8,16,128,128,U),new W(8,32,128,256,U),new W(32,128,258,1024,U),new W(32,258,258,4096,U)];function we(e){e.window_size=2*e.w_size,I(e.head),e.max_lazy_match=G[e.level].max_lazy,e.good_match=G[e.level].good_length,e.nice_match=G[e.level].nice_length,e.max_chain_length=G[e.level].max_chain,e.strstart=0,e.block_start=0,e.lookahead=0,e.insert=0,e.match_length=e.prev_length=k-1,e.match_available=0,e.ins_h=0}function Te(){this.strm=null,this.status=0,this.pending_buf=null,this.pending_buf_size=0,this.pending_out=0,this.pending=0,this.wrap=0,this.gzhead=null,this.gzindex=0,this.method=S,this.last_flush=-1,this.w_size=0,this.w_bits=0,this.w_mask=0,this.window=null,this.window_size=0,this.prev=null,this.head=null,this.ins_h=0,this.hash_size=0,this.hash_bits=0,this.hash_mask=0,this.hash_shift=0,this.block_start=0,this.match_length=0,this.prev_match=0,this.match_available=0,this.strstart=0,this.match_start=0,this.lookahead=0,this.prev_length=0,this.max_chain_length=0,this.max_lazy_match=0,this.level=0,this.strategy=0,this.good_match=0,this.nice_match=0,this.dyn_ltree=new t.Buf16(E*2),this.dyn_dtree=new t.Buf16((2*ne+1)*2),this.bl_tree=new t.Buf16((2*re+1)*2),I(this.dyn_ltree),I(this.dyn_dtree),I(this.bl_tree),this.l_desc=null,this.d_desc=null,this.bl_desc=null,this.bl_count=new t.Buf16(se+1),this.heap=new t.Buf16(2*te+1),I(this.heap),this.heap_len=0,this.heap_max=0,this.depth=new t.Buf16(2*te+1),I(this.depth),this.l_buf=0,this.lit_bufsize=0,this.last_lit=0,this.d_buf=0,this.opt_len=0,this.static_len=0,this.matches=0,this.insert=0,this.bi_buf=0,this.bi_valid=0}function K(e){var t;return!e||!e.state?ve(e,p):(e.total_in=e.total_out=0,e.data_type=x,t=e.state,t.pending=0,t.pending_out=0,t.wrap<0&&(t.wrap=-t.wrap),t.status=t.wrap?M:fe,e.adler=t.wrap===2?0:1,t.last_flush=o,n._tr_init(t),d)}function q(e){var t=K(e);return t===d&&we(e.state),t}function Ee(e,t){return!e||!e.state||e.state.wrap!==2?p:(e.state.gzhead=t,d)}function De(e,n,r,i,a,o){if(!e)return p;var s=1;if(n===g&&(n=6),i<0?(s=0,i=-i):i>15&&(s=2,i-=16),a<1||a>C||r!==S||i<8||i>15||n<0||n>9||o<0||o>y)return ve(e,p);i===8&&(i=9);var c=new Te;return e.state=c,c.strm=e,c.wrap=s,c.gzhead=null,c.w_bits=i,c.w_size=1<<c.w_bits,c.w_mask=c.w_size-1,c.hash_bits=a+7,c.hash_size=1<<c.hash_bits,c.hash_mask=c.hash_size-1,c.hash_shift=~~((c.hash_bits+k-1)/k),c.window=new t.Buf8(c.w_size*2),c.head=new t.Buf16(c.hash_size),c.prev=new t.Buf16(c.w_size),c.lit_bufsize=1<<a+6,c.pending_buf_size=c.lit_bufsize*4,c.pending_buf=new t.Buf8(c.pending_buf_size),c.d_buf=1*c.lit_bufsize,c.l_buf=3*c.lit_bufsize,c.level=n,c.strategy=o,c.method=r,q(e)}function Oe(e,t){return De(e,t,S,w,T,b)}function J(e,t){var r,a,m,g;if(!e||!e.state||t>u||t<0)return e?ve(e,p):p;if(a=e.state,!e.output||!e.input&&e.avail_in!==0||a.status===pe&&t!==l)return ve(e,e.avail_out===0?h:p);if(a.strm=e,r=a.last_flush,a.last_flush=t,a.status===M){if(a.wrap===2)e.adler=0,R(a,31),R(a,139),R(a,8),a.gzhead?(R(a,+!!a.gzhead.text+(a.gzhead.hcrc?2:0)+(a.gzhead.extra?4:0)+(a.gzhead.name?8:0)+(a.gzhead.comment?16:0)),R(a,a.gzhead.time&255),R(a,a.gzhead.time>>8&255),R(a,a.gzhead.time>>16&255),R(a,a.gzhead.time>>24&255),R(a,a.level===9?2:a.strategy>=ee||a.level<2?4:0),R(a,a.gzhead.os&255),a.gzhead.extra&&a.gzhead.extra.length&&(R(a,a.gzhead.extra.length&255),R(a,a.gzhead.extra.length>>8&255)),a.gzhead.hcrc&&(e.adler=i(e.adler,a.pending_buf,a.pending,0)),a.gzindex=0,a.status=le):(R(a,0),R(a,0),R(a,0),R(a,0),R(a,0),R(a,a.level===9?2:a.strategy>=ee||a.level<2?4:0),R(a,_e),a.status=fe);else{var _=S+(a.w_bits-8<<4)<<8,y=-1;y=a.strategy>=ee||a.level<2?0:a.level<6?1:a.level===6?2:3,_|=y<<6,a.strstart!==0&&(_|=ce),_+=31-_%31,a.status=fe,z(a,_),a.strstart!==0&&(z(a,e.adler>>>16),z(a,e.adler&65535)),e.adler=1}}if(a.status===le){if(a.gzhead.extra){for(m=a.pending;a.gzindex<(a.gzhead.extra.length&65535)&&!(a.pending===a.pending_buf_size&&(a.gzhead.hcrc&&a.pending>m&&(e.adler=i(e.adler,a.pending_buf,a.pending-m,m)),ye(e),m=a.pending,a.pending===a.pending_buf_size));)R(a,a.gzhead.extra[a.gzindex]&255),a.gzindex++;a.gzhead.hcrc&&a.pending>m&&(e.adler=i(e.adler,a.pending_buf,a.pending-m,m)),a.gzindex===a.gzhead.extra.length&&(a.gzindex=0,a.status=ue)}else a.status=ue}if(a.status===ue){if(a.gzhead.name){m=a.pending;do{if(a.pending===a.pending_buf_size&&(a.gzhead.hcrc&&a.pending>m&&(e.adler=i(e.adler,a.pending_buf,a.pending-m,m)),ye(e),m=a.pending,a.pending===a.pending_buf_size)){g=1;break}g=a.gzindex<a.gzhead.name.length?a.gzhead.name.charCodeAt(a.gzindex++)&255:0,R(a,g)}while(g!==0);a.gzhead.hcrc&&a.pending>m&&(e.adler=i(e.adler,a.pending_buf,a.pending-m,m)),g===0&&(a.gzindex=0,a.status=N)}else a.status=N}if(a.status===N){if(a.gzhead.comment){m=a.pending;do{if(a.pending===a.pending_buf_size&&(a.gzhead.hcrc&&a.pending>m&&(e.adler=i(e.adler,a.pending_buf,a.pending-m,m)),ye(e),m=a.pending,a.pending===a.pending_buf_size)){g=1;break}g=a.gzindex<a.gzhead.comment.length?a.gzhead.comment.charCodeAt(a.gzindex++)&255:0,R(a,g)}while(g!==0);a.gzhead.hcrc&&a.pending>m&&(e.adler=i(e.adler,a.pending_buf,a.pending-m,m)),g===0&&(a.status=de)}else a.status=de}if(a.status===de&&(a.gzhead.hcrc?(a.pending+2>a.pending_buf_size&&ye(e),a.pending+2<=a.pending_buf_size&&(R(a,e.adler&255),R(a,e.adler>>8&255),e.adler=0,a.status=fe)):a.status=fe),a.pending!==0){if(ye(e),e.avail_out===0)return a.last_flush=-1,d}else if(e.avail_in===0&&F(t)<=F(r)&&t!==l)return ve(e,h);if(a.status===pe&&e.avail_in!==0)return ve(e,h);if(e.avail_in!==0||a.lookahead!==0||t!==o&&a.status!==pe){var b=a.strategy===ee?Ce(a,t):a.strategy===v?Se(a,t):G[a.level].func(a,t);if((b===he||b===ge)&&(a.status=pe),b===P||b===he)return e.avail_out===0&&(a.last_flush=-1),d;if(b===me&&(t===s?n._tr_align(a):t!==u&&(n._tr_stored_block(a,0,0,!1),t===c&&(I(a.head),a.lookahead===0&&(a.strstart=0,a.block_start=0,a.insert=0))),ye(e),e.avail_out===0))return a.last_flush=-1,d}return t===l?a.wrap<=0?f:(a.wrap===2?(R(a,e.adler&255),R(a,e.adler>>8&255),R(a,e.adler>>16&255),R(a,e.adler>>24&255),R(a,e.total_in&255),R(a,e.total_in>>8&255),R(a,e.total_in>>16&255),R(a,e.total_in>>24&255)):(z(a,e.adler>>>16),z(a,e.adler&65535)),ye(e),a.wrap>0&&(a.wrap=-a.wrap),a.pending===0?f:d):d}function ke(e){var t;return!e||!e.state?p:(t=e.state.status,t!==M&&t!==le&&t!==ue&&t!==N&&t!==de&&t!==fe&&t!==pe?ve(e,p):(e.state=null,t===fe?ve(e,m):d))}function Ae(e,n){var i=n.length,a,o,s,c,l,u,f,m;if(!e||!e.state||(a=e.state,c=a.wrap,c===2||c===1&&a.status!==M||a.lookahead))return p;for(c===1&&(e.adler=r(e.adler,n,i,0)),a.wrap=0,i>=a.w_size&&(c===0&&(I(a.head),a.strstart=0,a.block_start=0,a.insert=0),m=new t.Buf8(a.w_size),t.arraySet(m,n,i-a.w_size,a.w_size,0),n=m,i=a.w_size),l=e.avail_in,u=e.next_in,f=e.input,e.avail_in=i,e.next_in=0,e.input=n,V(a);a.lookahead>=k;){o=a.strstart,s=a.lookahead-(k-1);do a.ins_h=(a.ins_h<<a.hash_shift^a.window[o+k-1])&a.hash_mask,a.prev[o&a.w_mask]=a.head[a.ins_h],a.head[a.ins_h]=o,o++;while(--s);a.strstart=o,a.lookahead=k-1,V(a)}return a.strstart+=a.lookahead,a.block_start=a.strstart,a.insert=a.lookahead,a.lookahead=0,a.match_length=a.prev_length=k-1,a.match_available=0,e.next_in=u,e.input=f,e.avail_in=l,a.wrap=c,d}e.deflateInit=Oe,e.deflateInit2=De,e.deflateReset=q,e.deflateResetKeep=K,e.deflateSetHeader=Ee,e.deflate=J,e.deflateEnd=ke,e.deflateSetDictionary=Ae,e.deflateInfo=`pako deflate (from Nodeca project)`})),k=/* @__PURE__ */ t((e=>{var t=ie(),n=!0,r=!0;try{String.fromCharCode.apply(null,[0])}catch{n=!1}try{String.fromCharCode.apply(null,/* @__PURE__ */ new Uint8Array(1))}catch{r=!1}for(var i=new t.Buf8(256),a=0;a<256;a++)i[a]=a>=252?6:a>=248?5:a>=240?4:a>=224?3:a>=192?2:1;i[254]=i[254]=1,e.string2buf=function(e){var n,r,i,a,o,s=e.length,c=0;for(a=0;a<s;a++)r=e.charCodeAt(a),(r&64512)==55296&&a+1<s&&(i=e.charCodeAt(a+1),(i&64512)==56320&&(r=65536+(r-55296<<10)+(i-56320),a++)),c+=r<128?1:r<2048?2:r<65536?3:4;for(n=new t.Buf8(c),o=0,a=0;o<c;a++)r=e.charCodeAt(a),(r&64512)==55296&&a+1<s&&(i=e.charCodeAt(a+1),(i&64512)==56320&&(r=65536+(r-55296<<10)+(i-56320),a++)),r<128?n[o++]=r:r<2048?(n[o++]=192|r>>>6,n[o++]=128|r&63):r<65536?(n[o++]=224|r>>>12,n[o++]=128|r>>>6&63,n[o++]=128|r&63):(n[o++]=240|r>>>18,n[o++]=128|r>>>12&63,n[o++]=128|r>>>6&63,n[o++]=128|r&63);return n};function o(e,i){if(i<65534&&(e.subarray&&r||!e.subarray&&n))return String.fromCharCode.apply(null,t.shrinkBuf(e,i));for(var a=``,o=0;o<i;o++)a+=String.fromCharCode(e[o]);return a}e.buf2binstring=function(e){return o(e,e.length)},e.binstring2buf=function(e){for(var n=new t.Buf8(e.length),r=0,i=n.length;r<i;r++)n[r]=e.charCodeAt(r);return n},e.buf2string=function(e,t){var n,r,a,s,c=t||e.length,l=Array(c*2);for(r=0,n=0;n<c;)if(a=e[n++],a<128)l[r++]=a;else if(s=i[a],s>4)l[r++]=65533,n+=s-1;else{for(a&=s===2?31:s===3?15:7;s>1&&n<c;)a=a<<6|e[n++]&63,s--;s>1?l[r++]=65533:a<65536?l[r++]=a:(a-=65536,l[r++]=55296|a>>10&1023,l[r++]=56320|a&1023)}return o(l,r)},e.utf8border=function(e,t){var n;for(t||=e.length,t>e.length&&(t=e.length),n=t-1;n>=0&&(e[n]&192)==128;)n--;return n<0||n===0?t:n+i[e[n]]>t?n:t}})),A=/* @__PURE__ */ t(((e,t)=>{function n(){this.input=null,this.next_in=0,this.avail_in=0,this.total_in=0,this.output=null,this.next_out=0,this.avail_out=0,this.total_out=0,this.msg=``,this.state=null,this.data_type=2,this.adler=0}t.exports=n})),j=/* @__PURE__ */ t((e=>{var t=se(),n=ie(),r=k(),i=oe(),a=A(),o=Object.prototype.toString,s=0,c=4,l=0,u=1,d=2,f=-1,p=0,m=8;function h(e){if(!(this instanceof h))return new h(e);this.options=n.assign({level:f,method:m,chunkSize:16384,windowBits:15,memLevel:8,strategy:p,to:``},e||{});var s=this.options;s.raw&&s.windowBits>0?s.windowBits=-s.windowBits:s.gzip&&s.windowBits>0&&s.windowBits<16&&(s.windowBits+=16),this.err=0,this.msg=``,this.ended=!1,this.chunks=[],this.strm=new a,this.strm.avail_out=0;var c=t.deflateInit2(this.strm,s.level,s.method,s.windowBits,s.memLevel,s.strategy);if(c!==l)throw Error(i[c]);if(s.header&&t.deflateSetHeader(this.strm,s.header),s.dictionary){var u=typeof s.dictionary==`string`?r.string2buf(s.dictionary):o.call(s.dictionary)===`[object ArrayBuffer]`?new Uint8Array(s.dictionary):s.dictionary;if(c=t.deflateSetDictionary(this.strm,u),c!==l)throw Error(i[c]);this._dict_set=!0}}h.prototype.push=function(e,i){var a=this.strm,f=this.options.chunkSize,p,m;if(this.ended)return!1;m=i===~~i?i:i===!0?c:s,a.input=typeof e==`string`?r.string2buf(e):o.call(e)===`[object ArrayBuffer]`?new Uint8Array(e):e,a.next_in=0,a.avail_in=a.input.length;do{if(a.avail_out===0&&(a.output=new n.Buf8(f),a.next_out=0,a.avail_out=f),p=t.deflate(a,m),p!==u&&p!==l)return this.onEnd(p),this.ended=!0,!1;(a.avail_out===0||a.avail_in===0&&(m===c||m===d))&&(this.options.to===`string`?this.onData(r.buf2binstring(n.shrinkBuf(a.output,a.next_out))):this.onData(n.shrinkBuf(a.output,a.next_out)))}while((a.avail_in>0||a.avail_out===0)&&p!==u);return m===c?(p=t.deflateEnd(this.strm),this.onEnd(p),this.ended=!0,p===l):(m===d&&(this.onEnd(l),a.avail_out=0),!0)},h.prototype.onData=function(e){this.chunks.push(e)},h.prototype.onEnd=function(e){e===l&&(this.result=this.options.to===`string`?this.chunks.join(``):n.flattenChunks(this.chunks)),this.chunks=[],this.err=e,this.msg=this.strm.msg};function g(e,t){var n=new h(t);if(n.push(e,!0),n.err)throw n.msg||i[n.err];return n.result}function _(e,t){return t||={},t.raw=!0,g(e,t)}function ee(e,t){return t||={},t.gzip=!0,g(e,t)}e.Deflate=h,e.deflate=g,e.deflateRaw=_,e.gzip=ee})),ce=/* @__PURE__ */ t(((e,t)=>{t.exports=function(e,t){var n=e.state,r=e.next_in,i,a,o,s,c,l,u,d,f,p,m,h,g,_,ee,v,y,b,x,S,C,w=e.input,T;i=r+(e.avail_in-5),a=e.next_out,T=e.output,o=a-(t-e.avail_out),s=a+(e.avail_out-257),c=n.dmax,l=n.wsize,u=n.whave,d=n.wnext,f=n.window,p=n.hold,m=n.bits,h=n.lencode,g=n.distcode,_=(1<<n.lenbits)-1,ee=(1<<n.distbits)-1;top:do{m<15&&(p+=w[r++]<<m,m+=8,p+=w[r++]<<m,m+=8),v=h[p&_];dolen:for(;;){if(y=v>>>24,p>>>=y,m-=y,y=v>>>16&255,y===0)T[a++]=v&65535;else if(y&16){b=v&65535,y&=15,y&&(m<y&&(p+=w[r++]<<m,m+=8),b+=p&(1<<y)-1,p>>>=y,m-=y),m<15&&(p+=w[r++]<<m,m+=8,p+=w[r++]<<m,m+=8),v=g[p&ee];dodist:for(;;){if(y=v>>>24,p>>>=y,m-=y,y=v>>>16&255,y&16){if(x=v&65535,y&=15,m<y&&(p+=w[r++]<<m,m+=8,m<y&&(p+=w[r++]<<m,m+=8)),x+=p&(1<<y)-1,x>c){e.msg=`invalid distance too far back`,n.mode=30;break top}if(p>>>=y,m-=y,y=a-o,x>y){if(y=x-y,y>u&&n.sane){e.msg=`invalid distance too far back`,n.mode=30;break top}if(S=0,C=f,d===0){if(S+=l-y,y<b){b-=y;do T[a++]=f[S++];while(--y);S=a-x,C=T}}else if(d<y){if(S+=l+d-y,y-=d,y<b){b-=y;do T[a++]=f[S++];while(--y);if(S=0,d<b){y=d,b-=y;do T[a++]=f[S++];while(--y);S=a-x,C=T}}}else if(S+=d-y,y<b){b-=y;do T[a++]=f[S++];while(--y);S=a-x,C=T}for(;b>2;)T[a++]=C[S++],T[a++]=C[S++],T[a++]=C[S++],b-=3;b&&(T[a++]=C[S++],b>1&&(T[a++]=C[S++]))}else{S=a-x;do T[a++]=T[S++],T[a++]=T[S++],T[a++]=T[S++],b-=3;while(b>2);b&&(T[a++]=T[S++],b>1&&(T[a++]=T[S++]))}}else if(y&64){e.msg=`invalid distance code`,n.mode=30;break top}else{v=g[(v&65535)+(p&(1<<y)-1)];continue dodist}break}}else if(!(y&64)){v=h[(v&65535)+(p&(1<<y)-1)];continue dolen}else if(y&32){n.mode=12;break top}else{e.msg=`invalid literal/length code`,n.mode=30;break top}break}}while(r<i&&a<s);b=m>>3,r-=b,m-=b<<3,p&=(1<<m)-1,e.next_in=r,e.next_out=a,e.avail_in=r<i?5+(i-r):5-(r-i),e.avail_out=a<s?257+(s-a):257-(a-s),n.hold=p,n.bits=m}})),M=/* @__PURE__ */ t(((e,t)=>{var n=ie(),r=15,i=852,a=592,o=0,s=1,c=2,l=[3,4,5,6,7,8,9,10,11,13,15,17,19,23,27,31,35,43,51,59,67,83,99,115,131,163,195,227,258,0,0],u=[16,16,16,16,16,16,16,16,17,17,17,17,18,18,18,18,19,19,19,19,20,20,20,20,21,21,21,21,16,72,78],d=[1,2,3,4,5,7,9,13,17,25,33,49,65,97,129,193,257,385,513,769,1025,1537,2049,3073,4097,6145,8193,12289,16385,24577,0,0],f=[16,16,16,16,17,17,18,18,19,19,20,20,21,21,22,22,23,23,24,24,25,25,26,26,27,27,28,28,29,29,64,64];t.exports=function(e,t,p,m,h,g,_,ee){var v=ee.bits,y=0,b=0,x=0,S=0,C=0,w=0,T=0,te=0,ne=0,re=0,E,ie,ae,D,O,oe=null,se=0,k,A=new n.Buf16(r+1),j=new n.Buf16(r+1),ce=null,M=0,le,ue,N;for(y=0;y<=r;y++)A[y]=0;for(b=0;b<m;b++)A[t[p+b]]++;for(C=v,S=r;S>=1&&A[S]===0;S--);if(C>S&&(C=S),S===0)return h[g++]=20971520,h[g++]=20971520,ee.bits=1,0;for(x=1;x<S&&A[x]===0;x++);for(C<x&&(C=x),te=1,y=1;y<=r;y++)if(te<<=1,te-=A[y],te<0)return-1;if(te>0&&(e===o||S!==1))return-1;for(j[1]=0,y=1;y<r;y++)j[y+1]=j[y]+A[y];for(b=0;b<m;b++)t[p+b]!==0&&(_[j[t[p+b]]++]=b);if(e===o?(oe=ce=_,k=19):e===s?(oe=l,se-=257,ce=u,M-=257,k=256):(oe=d,ce=f,k=-1),re=0,b=0,y=x,O=g,w=C,T=0,ae=-1,ne=1<<C,D=ne-1,e===s&&ne>i||e===c&&ne>a)return 1;for(;;){le=y-T,_[b]<k?(ue=0,N=_[b]):_[b]>k?(ue=ce[M+_[b]],N=oe[se+_[b]]):(ue=96,N=0),E=1<<y-T,ie=1<<w,x=ie;do ie-=E,h[O+(re>>T)+ie]=le<<24|ue<<16|N;while(ie!==0);for(E=1<<y-1;re&E;)E>>=1;if(E===0?re=0:(re&=E-1,re+=E),b++,--A[y]===0){if(y===S)break;y=t[p+_[b]]}if(y>C&&(re&D)!==ae){for(T===0&&(T=C),O+=x,w=y-T,te=1<<w;w+T<S&&(te-=A[w+T],!(te<=0));)w++,te<<=1;if(ne+=1<<w,e===s&&ne>i||e===c&&ne>a)return 1;ae=re&D,h[ae]=C<<24|w<<16|O-g}}return re!==0&&(h[O+re]=y-T<<24|4194304),ee.bits=C,0}})),le=/* @__PURE__ */ t((e=>{var t=ie(),n=D(),r=O(),i=ce(),a=M(),o=0,s=1,c=2,l=4,u=5,d=6,f=0,p=1,m=2,h=-2,g=-3,_=-4,ee=-5,v=8,y=1,b=2,x=3,S=4,C=5,w=6,T=7,te=8,ne=9,re=10,E=11,ae=12,oe=13,se=14,k=15,A=16,j=17,le=18,ue=19,N=20,de=21,fe=22,pe=23,P=24,me=25,he=26,ge=27,_e=28,ve=29,F=30,I=31,ye=32,L=852,R=592,z=15;function be(e){return(e>>>24&255)+(e>>>8&65280)+((e&65280)<<8)+((e&255)<<24)}function B(){this.mode=0,this.last=!1,this.wrap=0,this.havedict=!1,this.flags=0,this.dmax=0,this.check=0,this.total=0,this.head=null,this.wbits=0,this.wsize=0,this.whave=0,this.wnext=0,this.window=null,this.hold=0,this.bits=0,this.length=0,this.offset=0,this.extra=0,this.lencode=null,this.distcode=null,this.lenbits=0,this.distbits=0,this.ncode=0,this.nlen=0,this.ndist=0,this.have=0,this.next=null,this.lens=new t.Buf16(320),this.work=new t.Buf16(288),this.lendyn=null,this.distdyn=null,this.sane=0,this.back=0,this.was=0}function V(e){var n;return!e||!e.state?h:(n=e.state,e.total_in=e.total_out=n.total=0,e.msg=``,n.wrap&&(e.adler=n.wrap&1),n.mode=y,n.last=0,n.havedict=0,n.dmax=32768,n.head=null,n.hold=0,n.bits=0,n.lencode=n.lendyn=new t.Buf32(L),n.distcode=n.distdyn=new t.Buf32(R),n.sane=1,n.back=-1,f)}function xe(e){var t;return!e||!e.state?h:(t=e.state,t.wsize=0,t.whave=0,t.wnext=0,V(e))}function H(e,t){var n,r;return!e||!e.state||(r=e.state,t<0?(n=0,t=-t):(n=(t>>4)+1,t<48&&(t&=15)),t&&(t<8||t>15))?h:(r.window!==null&&r.wbits!==t&&(r.window=null),r.wrap=n,r.wbits=t,xe(e))}function U(e,t){var n,r;return e?(r=new B,e.state=r,r.window=null,n=H(e,t),n!==f&&(e.state=null),n):h}function Se(e){return U(e,z)}var Ce=!0,W,G;function we(e){if(Ce){var n;for(W=new t.Buf32(512),G=new t.Buf32(32),n=0;n<144;)e.lens[n++]=8;for(;n<256;)e.lens[n++]=9;for(;n<280;)e.lens[n++]=7;for(;n<288;)e.lens[n++]=8;for(a(s,e.lens,0,288,W,0,e.work,{bits:9}),n=0;n<32;)e.lens[n++]=5;a(c,e.lens,0,32,G,0,e.work,{bits:5}),Ce=!1}e.lencode=W,e.lenbits=9,e.distcode=G,e.distbits=5}function Te(e,n,r,i){var a,o=e.state;return o.window===null&&(o.wsize=1<<o.wbits,o.wnext=0,o.whave=0,o.window=new t.Buf8(o.wsize)),i>=o.wsize?(t.arraySet(o.window,n,r-o.wsize,o.wsize,0),o.wnext=0,o.whave=o.wsize):(a=o.wsize-o.wnext,a>i&&(a=i),t.arraySet(o.window,n,r-i,a,o.wnext),i-=a,i?(t.arraySet(o.window,n,r-i,i,0),o.wnext=i,o.whave=o.wsize):(o.wnext+=a,o.wnext===o.wsize&&(o.wnext=0),o.whave<o.wsize&&(o.whave+=a))),0}function K(e,ie){var D,O,ce,M,L,R,z,B,V,xe,H,U,Se,Ce,W=0,G,K,q,Ee,De,Oe,J,ke,Ae=new t.Buf8(4),je,Y,Me=[16,17,18,0,8,7,9,6,10,5,11,4,12,3,13,2,14,1,15];if(!e||!e.state||!e.output||!e.input&&e.avail_in!==0)return h;D=e.state,D.mode===ae&&(D.mode=oe),L=e.next_out,ce=e.output,z=e.avail_out,M=e.next_in,O=e.input,R=e.avail_in,B=D.hold,V=D.bits,xe=R,H=z,ke=f;inf_leave:for(;;)switch(D.mode){case y:if(D.wrap===0){D.mode=oe;break}for(;V<16;){if(R===0)break inf_leave;R--,B+=O[M++]<<V,V+=8}if(D.wrap&2&&B===35615){D.check=0,Ae[0]=B&255,Ae[1]=B>>>8&255,D.check=r(D.check,Ae,2,0),B=0,V=0,D.mode=b;break}if(D.flags=0,D.head&&(D.head.done=!1),!(D.wrap&1)||(((B&255)<<8)+(B>>8))%31){e.msg=`incorrect header check`,D.mode=F;break}if((B&15)!==v){e.msg=`unknown compression method`,D.mode=F;break}if(B>>>=4,V-=4,J=(B&15)+8,D.wbits===0)D.wbits=J;else if(J>D.wbits){e.msg=`invalid window size`,D.mode=F;break}D.dmax=1<<J,e.adler=D.check=1,D.mode=B&512?re:ae,B=0,V=0;break;case b:for(;V<16;){if(R===0)break inf_leave;R--,B+=O[M++]<<V,V+=8}if(D.flags=B,(D.flags&255)!==v){e.msg=`unknown compression method`,D.mode=F;break}if(D.flags&57344){e.msg=`unknown header flags set`,D.mode=F;break}D.head&&(D.head.text=B>>8&1),D.flags&512&&(Ae[0]=B&255,Ae[1]=B>>>8&255,D.check=r(D.check,Ae,2,0)),B=0,V=0,D.mode=x;case x:for(;V<32;){if(R===0)break inf_leave;R--,B+=O[M++]<<V,V+=8}D.head&&(D.head.time=B),D.flags&512&&(Ae[0]=B&255,Ae[1]=B>>>8&255,Ae[2]=B>>>16&255,Ae[3]=B>>>24&255,D.check=r(D.check,Ae,4,0)),B=0,V=0,D.mode=S;case S:for(;V<16;){if(R===0)break inf_leave;R--,B+=O[M++]<<V,V+=8}D.head&&(D.head.xflags=B&255,D.head.os=B>>8),D.flags&512&&(Ae[0]=B&255,Ae[1]=B>>>8&255,D.check=r(D.check,Ae,2,0)),B=0,V=0,D.mode=C;case C:if(D.flags&1024){for(;V<16;){if(R===0)break inf_leave;R--,B+=O[M++]<<V,V+=8}D.length=B,D.head&&(D.head.extra_len=B),D.flags&512&&(Ae[0]=B&255,Ae[1]=B>>>8&255,D.check=r(D.check,Ae,2,0)),B=0,V=0}else D.head&&(D.head.extra=null);D.mode=w;case w:if(D.flags&1024&&(U=D.length,U>R&&(U=R),U&&(D.head&&(J=D.head.extra_len-D.length,D.head.extra||(D.head.extra=Array(D.head.extra_len)),t.arraySet(D.head.extra,O,M,U,J)),D.flags&512&&(D.check=r(D.check,O,U,M)),R-=U,M+=U,D.length-=U),D.length))break inf_leave;D.length=0,D.mode=T;case T:if(D.flags&2048){if(R===0)break inf_leave;U=0;do J=O[M+U++],D.head&&J&&D.length<65536&&(D.head.name+=String.fromCharCode(J));while(J&&U<R);if(D.flags&512&&(D.check=r(D.check,O,U,M)),R-=U,M+=U,J)break inf_leave}else D.head&&(D.head.name=null);D.length=0,D.mode=te;case te:if(D.flags&4096){if(R===0)break inf_leave;U=0;do J=O[M+U++],D.head&&J&&D.length<65536&&(D.head.comment+=String.fromCharCode(J));while(J&&U<R);if(D.flags&512&&(D.check=r(D.check,O,U,M)),R-=U,M+=U,J)break inf_leave}else D.head&&(D.head.comment=null);D.mode=ne;case ne:if(D.flags&512){for(;V<16;){if(R===0)break inf_leave;R--,B+=O[M++]<<V,V+=8}if(B!==(D.check&65535)){e.msg=`header crc mismatch`,D.mode=F;break}B=0,V=0}D.head&&(D.head.hcrc=D.flags>>9&1,D.head.done=!0),e.adler=D.check=0,D.mode=ae;break;case re:for(;V<32;){if(R===0)break inf_leave;R--,B+=O[M++]<<V,V+=8}e.adler=D.check=be(B),B=0,V=0,D.mode=E;case E:if(D.havedict===0)return e.next_out=L,e.avail_out=z,e.next_in=M,e.avail_in=R,D.hold=B,D.bits=V,m;e.adler=D.check=1,D.mode=ae;case ae:if(ie===u||ie===d)break inf_leave;case oe:if(D.last){B>>>=V&7,V-=V&7,D.mode=ge;break}for(;V<3;){if(R===0)break inf_leave;R--,B+=O[M++]<<V,V+=8}switch(D.last=B&1,B>>>=1,--V,B&3){case 0:D.mode=se;break;case 1:if(we(D),D.mode=N,ie===d){B>>>=2,V-=2;break inf_leave}break;case 2:D.mode=j;break;case 3:e.msg=`invalid block type`,D.mode=F}B>>>=2,V-=2;break;case se:for(B>>>=V&7,V-=V&7;V<32;){if(R===0)break inf_leave;R--,B+=O[M++]<<V,V+=8}if((B&65535)!=(B>>>16^65535)){e.msg=`invalid stored block lengths`,D.mode=F;break}if(D.length=B&65535,B=0,V=0,D.mode=k,ie===d)break inf_leave;case k:D.mode=A;case A:if(U=D.length,U){if(U>R&&(U=R),U>z&&(U=z),U===0)break inf_leave;t.arraySet(ce,O,M,U,L),R-=U,M+=U,z-=U,L+=U,D.length-=U;break}D.mode=ae;break;case j:for(;V<14;){if(R===0)break inf_leave;R--,B+=O[M++]<<V,V+=8}if(D.nlen=(B&31)+257,B>>>=5,V-=5,D.ndist=(B&31)+1,B>>>=5,V-=5,D.ncode=(B&15)+4,B>>>=4,V-=4,D.nlen>286||D.ndist>30){e.msg=`too many length or distance symbols`,D.mode=F;break}D.have=0,D.mode=le;case le:for(;D.have<D.ncode;){for(;V<3;){if(R===0)break inf_leave;R--,B+=O[M++]<<V,V+=8}D.lens[Me[D.have++]]=B&7,B>>>=3,V-=3}for(;D.have<19;)D.lens[Me[D.have++]]=0;if(D.lencode=D.lendyn,D.lenbits=7,je={bits:D.lenbits},ke=a(o,D.lens,0,19,D.lencode,0,D.work,je),D.lenbits=je.bits,ke){e.msg=`invalid code lengths set`,D.mode=F;break}D.have=0,D.mode=ue;case ue:for(;D.have<D.nlen+D.ndist;){for(;W=D.lencode[B&(1<<D.lenbits)-1],G=W>>>24,K=W>>>16&255,q=W&65535,!(G<=V);){if(R===0)break inf_leave;R--,B+=O[M++]<<V,V+=8}if(q<16)B>>>=G,V-=G,D.lens[D.have++]=q;else{if(q===16){for(Y=G+2;V<Y;){if(R===0)break inf_leave;R--,B+=O[M++]<<V,V+=8}if(B>>>=G,V-=G,D.have===0){e.msg=`invalid bit length repeat`,D.mode=F;break}J=D.lens[D.have-1],U=3+(B&3),B>>>=2,V-=2}else if(q===17){for(Y=G+3;V<Y;){if(R===0)break inf_leave;R--,B+=O[M++]<<V,V+=8}B>>>=G,V-=G,J=0,U=3+(B&7),B>>>=3,V-=3}else{for(Y=G+7;V<Y;){if(R===0)break inf_leave;R--,B+=O[M++]<<V,V+=8}B>>>=G,V-=G,J=0,U=11+(B&127),B>>>=7,V-=7}if(D.have+U>D.nlen+D.ndist){e.msg=`invalid bit length repeat`,D.mode=F;break}for(;U--;)D.lens[D.have++]=J}}if(D.mode===F)break;if(D.lens[256]===0){e.msg=`invalid code -- missing end-of-block`,D.mode=F;break}if(D.lenbits=9,je={bits:D.lenbits},ke=a(s,D.lens,0,D.nlen,D.lencode,0,D.work,je),D.lenbits=je.bits,ke){e.msg=`invalid literal/lengths set`,D.mode=F;break}if(D.distbits=6,D.distcode=D.distdyn,je={bits:D.distbits},ke=a(c,D.lens,D.nlen,D.ndist,D.distcode,0,D.work,je),D.distbits=je.bits,ke){e.msg=`invalid distances set`,D.mode=F;break}if(D.mode=N,ie===d)break inf_leave;case N:D.mode=de;case de:if(R>=6&&z>=258){e.next_out=L,e.avail_out=z,e.next_in=M,e.avail_in=R,D.hold=B,D.bits=V,i(e,H),L=e.next_out,ce=e.output,z=e.avail_out,M=e.next_in,O=e.input,R=e.avail_in,B=D.hold,V=D.bits,D.mode===ae&&(D.back=-1);break}for(D.back=0;W=D.lencode[B&(1<<D.lenbits)-1],G=W>>>24,K=W>>>16&255,q=W&65535,!(G<=V);){if(R===0)break inf_leave;R--,B+=O[M++]<<V,V+=8}if(K&&!(K&240)){for(Ee=G,De=K,Oe=q;W=D.lencode[Oe+((B&(1<<Ee+De)-1)>>Ee)],G=W>>>24,K=W>>>16&255,q=W&65535,!(Ee+G<=V);){if(R===0)break inf_leave;R--,B+=O[M++]<<V,V+=8}B>>>=Ee,V-=Ee,D.back+=Ee}if(B>>>=G,V-=G,D.back+=G,D.length=q,K===0){D.mode=he;break}if(K&32){D.back=-1,D.mode=ae;break}if(K&64){e.msg=`invalid literal/length code`,D.mode=F;break}D.extra=K&15,D.mode=fe;case fe:if(D.extra){for(Y=D.extra;V<Y;){if(R===0)break inf_leave;R--,B+=O[M++]<<V,V+=8}D.length+=B&(1<<D.extra)-1,B>>>=D.extra,V-=D.extra,D.back+=D.extra}D.was=D.length,D.mode=pe;case pe:for(;W=D.distcode[B&(1<<D.distbits)-1],G=W>>>24,K=W>>>16&255,q=W&65535,!(G<=V);){if(R===0)break inf_leave;R--,B+=O[M++]<<V,V+=8}if(!(K&240)){for(Ee=G,De=K,Oe=q;W=D.distcode[Oe+((B&(1<<Ee+De)-1)>>Ee)],G=W>>>24,K=W>>>16&255,q=W&65535,!(Ee+G<=V);){if(R===0)break inf_leave;R--,B+=O[M++]<<V,V+=8}B>>>=Ee,V-=Ee,D.back+=Ee}if(B>>>=G,V-=G,D.back+=G,K&64){e.msg=`invalid distance code`,D.mode=F;break}D.offset=q,D.extra=K&15,D.mode=P;case P:if(D.extra){for(Y=D.extra;V<Y;){if(R===0)break inf_leave;R--,B+=O[M++]<<V,V+=8}D.offset+=B&(1<<D.extra)-1,B>>>=D.extra,V-=D.extra,D.back+=D.extra}if(D.offset>D.dmax){e.msg=`invalid distance too far back`,D.mode=F;break}D.mode=me;case me:if(z===0)break inf_leave;if(U=H-z,D.offset>U){if(U=D.offset-U,U>D.whave&&D.sane){e.msg=`invalid distance too far back`,D.mode=F;break}U>D.wnext?(U-=D.wnext,Se=D.wsize-U):Se=D.wnext-U,U>D.length&&(U=D.length),Ce=D.window}else Ce=ce,Se=L-D.offset,U=D.length;U>z&&(U=z),z-=U,D.length-=U;do ce[L++]=Ce[Se++];while(--U);D.length===0&&(D.mode=de);break;case he:if(z===0)break inf_leave;ce[L++]=D.length,z--,D.mode=de;break;case ge:if(D.wrap){for(;V<32;){if(R===0)break inf_leave;R--,B|=O[M++]<<V,V+=8}if(H-=z,e.total_out+=H,D.total+=H,H&&(e.adler=D.check=D.flags?r(D.check,ce,H,L-H):n(D.check,ce,H,L-H)),H=z,(D.flags?B:be(B))!==D.check){e.msg=`incorrect data check`,D.mode=F;break}B=0,V=0}D.mode=_e;case _e:if(D.wrap&&D.flags){for(;V<32;){if(R===0)break inf_leave;R--,B+=O[M++]<<V,V+=8}if(B!==(D.total|0)){e.msg=`incorrect length check`,D.mode=F;break}B=0,V=0}D.mode=ve;case ve:ke=p;break inf_leave;case F:ke=g;break inf_leave;case I:return _;case ye:default:return h}return e.next_out=L,e.avail_out=z,e.next_in=M,e.avail_in=R,D.hold=B,D.bits=V,(D.wsize||H!==e.avail_out&&D.mode<F&&(D.mode<ge||ie!==l))&&Te(e,e.output,e.next_out,H-e.avail_out)?(D.mode=I,_):(xe-=e.avail_in,H-=e.avail_out,e.total_in+=xe,e.total_out+=H,D.total+=H,D.wrap&&H&&(e.adler=D.check=D.flags?r(D.check,ce,H,e.next_out-H):n(D.check,ce,H,e.next_out-H)),e.data_type=D.bits+(D.last?64:0)+(D.mode===ae?128:0)+(D.mode===N||D.mode===k?256:0),(xe===0&&H===0||ie===l)&&ke===f&&(ke=ee),ke)}function q(e){if(!e||!e.state)return h;var t=e.state;return t.window&&=null,e.state=null,f}function Ee(e,t){var n;return!e||!e.state||(n=e.state,!(n.wrap&2))?h:(n.head=t,t.done=!1,f)}function De(e,t){var r=t.length,i,a,o;return!e||!e.state||(i=e.state,i.wrap!==0&&i.mode!==E)?h:i.mode===E&&(a=1,a=n(a,t,r,0),a!==i.check)?g:(o=Te(e,t,r,r),o?(i.mode=I,_):(i.havedict=1,f))}e.inflateReset=xe,e.inflateReset2=H,e.inflateResetKeep=V,e.inflateInit=Se,e.inflateInit2=U,e.inflate=K,e.inflateEnd=q,e.inflateGetHeader=Ee,e.inflateSetDictionary=De,e.inflateInfo=`pako inflate (from Nodeca project)`})),ue=/* @__PURE__ */ t(((e,t)=>{t.exports={Z_NO_FLUSH:0,Z_PARTIAL_FLUSH:1,Z_SYNC_FLUSH:2,Z_FULL_FLUSH:3,Z_FINISH:4,Z_BLOCK:5,Z_TREES:6,Z_OK:0,Z_STREAM_END:1,Z_NEED_DICT:2,Z_ERRNO:-1,Z_STREAM_ERROR:-2,Z_DATA_ERROR:-3,Z_BUF_ERROR:-5,Z_NO_COMPRESSION:0,Z_BEST_SPEED:1,Z_BEST_COMPRESSION:9,Z_DEFAULT_COMPRESSION:-1,Z_FILTERED:1,Z_HUFFMAN_ONLY:2,Z_RLE:3,Z_FIXED:4,Z_DEFAULT_STRATEGY:0,Z_BINARY:0,Z_TEXT:1,Z_UNKNOWN:2,Z_DEFLATED:8}})),N=/* @__PURE__ */ t(((e,t)=>{function n(){this.text=0,this.time=0,this.xflags=0,this.os=0,this.extra=null,this.extra_len=0,this.name=``,this.comment=``,this.hcrc=0,this.done=!1}t.exports=n})),de=/* @__PURE__ */ t((e=>{var t=le(),n=ie(),r=k(),i=ue(),a=oe(),o=A(),s=N(),c=Object.prototype.toString;function l(e){if(!(this instanceof l))return new l(e);this.options=n.assign({chunkSize:16384,windowBits:0,to:``},e||{});var u=this.options;u.raw&&u.windowBits>=0&&u.windowBits<16&&(u.windowBits=-u.windowBits,u.windowBits===0&&(u.windowBits=-15)),u.windowBits>=0&&u.windowBits<16&&!(e&&e.windowBits)&&(u.windowBits+=32),u.windowBits>15&&u.windowBits<48&&(u.windowBits&15||(u.windowBits|=15)),this.err=0,this.msg=``,this.ended=!1,this.chunks=[],this.strm=new o,this.strm.avail_out=0;var d=t.inflateInit2(this.strm,u.windowBits);if(d!==i.Z_OK||(this.header=new s,t.inflateGetHeader(this.strm,this.header),u.dictionary&&(typeof u.dictionary==`string`?u.dictionary=r.string2buf(u.dictionary):c.call(u.dictionary)===`[object ArrayBuffer]`&&(u.dictionary=new Uint8Array(u.dictionary)),u.raw&&(d=t.inflateSetDictionary(this.strm,u.dictionary),d!==i.Z_OK))))throw Error(a[d])}l.prototype.push=function(e,a){var o=this.strm,s=this.options.chunkSize,l=this.options.dictionary,u,d,f,p,m,h=!1;if(this.ended)return!1;d=a===~~a?a:a===!0?i.Z_FINISH:i.Z_NO_FLUSH,o.input=typeof e==`string`?r.binstring2buf(e):c.call(e)===`[object ArrayBuffer]`?new Uint8Array(e):e,o.next_in=0,o.avail_in=o.input.length;do{if(o.avail_out===0&&(o.output=new n.Buf8(s),o.next_out=0,o.avail_out=s),u=t.inflate(o,i.Z_NO_FLUSH),u===i.Z_NEED_DICT&&l&&(u=t.inflateSetDictionary(this.strm,l)),u===i.Z_BUF_ERROR&&h===!0&&(u=i.Z_OK,h=!1),u!==i.Z_STREAM_END&&u!==i.Z_OK)return this.onEnd(u),this.ended=!0,!1;o.next_out&&(o.avail_out===0||u===i.Z_STREAM_END||o.avail_in===0&&(d===i.Z_FINISH||d===i.Z_SYNC_FLUSH))&&(this.options.to===`string`?(f=r.utf8border(o.output,o.next_out),p=o.next_out-f,m=r.buf2string(o.output,f),o.next_out=p,o.avail_out=s-p,p&&n.arraySet(o.output,o.output,f,p,0),this.onData(m)):this.onData(n.shrinkBuf(o.output,o.next_out))),o.avail_in===0&&o.avail_out===0&&(h=!0)}while((o.avail_in>0||o.avail_out===0)&&u!==i.Z_STREAM_END);return u===i.Z_STREAM_END&&(d=i.Z_FINISH),d===i.Z_FINISH?(u=t.inflateEnd(this.strm),this.onEnd(u),this.ended=!0,u===i.Z_OK):(d===i.Z_SYNC_FLUSH&&(this.onEnd(i.Z_OK),o.avail_out=0),!0)},l.prototype.onData=function(e){this.chunks.push(e)},l.prototype.onEnd=function(e){e===i.Z_OK&&(this.result=this.options.to===`string`?this.chunks.join(``):n.flattenChunks(this.chunks)),this.chunks=[],this.err=e,this.msg=this.strm.msg};function u(e,t){var n=new l(t);if(n.push(e,!0),n.err)throw n.msg||a[n.err];return n.result}function d(e,t){return t||={},t.raw=!0,u(e,t)}e.Inflate=l,e.inflate=u,e.inflateRaw=d,e.ungzip=u})),fe=/* @__PURE__ */ i((/* @__PURE__ */ t(((e,t)=>{var n=ie().assign,r=j(),i=de(),a=ue(),o={};n(o,r,i,a),t.exports=o})))(),1),pe=r();const P=()=>`/tmp`,me=()=>({username:`navegador`}),he=e=>decodeURIComponent(new URL(String(e)).pathname),ge=e=>pe.Buffer.from(fe.default.gzip(e)),_e=e=>pe.Buffer.from(fe.default.ungzip(e)),ve=new TextEncoder,F=e=>typeof e==`string`?ve.encode(e):e instanceof Uint8Array?e:new Uint8Array(e),I=(e,t)=>e>>>t|e<<32-t,ye=(e,t)=>e<<t|e>>>32-t,L=new Uint32Array([1116352408,1899447441,3049323471,3921009573,961987163,1508970993,2453635748,2870763221,3624381080,310598401,607225278,1426881987,1925078388,2162078206,2614888103,3248222580,3835390401,4022224774,264347078,604807628,770255983,1249150122,1555081692,1996064986,2554220882,2821834349,2952996808,3210313671,3336571891,3584528711,113926993,338241895,666307205,773529912,1294757372,1396182291,1695183700,1986661051,2177026350,2456956037,2730485921,2820302411,3259730800,3345764771,3516065817,3600352804,4094571909,275423344,430227734,506948616,659060556,883997877,958139571,1322822218,1537002063,1747873779,1955562222,2024104815,2227730452,2361852424,2428436474,2756734187,3204031479,3329325298]);function R(e){let t=e.length,n=Math.ceil((t+9)/64)*64,r=new Uint8Array(n);r.set(e),r[t]=128;let i=new DataView(r.buffer);return i.setUint32(n-8,Math.floor(t/536870912)),i.setUint32(n-4,t*8>>>0),r}function z(e){let t=R(e),n=new DataView(t.buffer),r=/* @__PURE__ */ new Uint32Array(64),i=new Uint32Array([1779033703,3144134277,1013904242,2773480762,1359893119,2600822924,528734635,1541459225]);for(let e=0;e<t.length;e+=64){for(let t=0;t<16;t++)r[t]=n.getUint32(e+t*4);for(let e=16;e<64;e++){let t=I(r[e-15],7)^I(r[e-15],18)^r[e-15]>>>3,n=I(r[e-2],17)^I(r[e-2],19)^r[e-2]>>>10;r[e]=r[e-16]+t+r[e-7]+n>>>0}let[t,a,o,s,c,l,u,d]=i;for(let e=0;e<64;e++){let n=d+(I(c,6)^I(c,11)^I(c,25))+(c&l^~c&u)+L[e]+r[e]>>>0,i=(I(t,2)^I(t,13)^I(t,22))+(t&a^t&o^a&o)>>>0;d=u,u=l,l=c,c=s+n>>>0,s=o,o=a,a=t,t=n+i>>>0}i[0]+=t,i[1]+=a,i[2]+=o,i[3]+=s,i[4]+=c,i[5]+=l,i[6]+=u,i[7]+=d}let a=/* @__PURE__ */ new Uint8Array(32),o=new DataView(a.buffer);return i.forEach((e,t)=>o.setUint32(t*4,e)),a}function be(e){let t=R(e),n=new DataView(t.buffer),r=/* @__PURE__ */ new Uint32Array(80),i=new Uint32Array([1732584193,4023233417,2562383102,271733878,3285377520]);for(let e=0;e<t.length;e+=64){for(let t=0;t<16;t++)r[t]=n.getUint32(e+t*4);for(let e=16;e<80;e++)r[e]=ye(r[e-3]^r[e-8]^r[e-14]^r[e-16],1);let[t,a,o,s,c]=i;for(let e=0;e<80;e++){let[n,i]=e<20?[a&o|~a&s,1518500249]:e<40?[a^o^s,1859775393]:e<60?[a&o|a&s|o&s,2400959708]:[a^o^s,3395469782],l=ye(t,5)+n+c+i+r[e]>>>0;c=s,s=o,o=ye(a,30)>>>0,a=t,t=l}i[0]+=t,i[1]+=a,i[2]+=o,i[3]+=s,i[4]+=c}let a=/* @__PURE__ */ new Uint8Array(20),o=new DataView(a.buffer);return i.forEach((e,t)=>o.setUint32(t*4,e)),a}function B(e){let t=[],n={update(e){return t.push(F(e)),n},digest(n){let r=t.reduce((e,t)=>e+t.length,0),i=new Uint8Array(r),a=0;for(let e of t)i.set(e,a),a+=e.length;return[...e===`sha1`?be(i):e===`sha256`?z(i):(()=>{throw Error(`hash ${e} não disponível`)})()].map(e=>e.toString(16).padStart(2,`0`)).join(``)}};return n}const V=JSON.parse(d(new URL(`../package.json`,`file:///nucleo/src/versao.ts`),`utf8`)).version;let xe=null;function H(){if(xe)return xe;let e=he(new URL(`./`,`file:///nucleo/src/versao.ts`)),t=[],n=e=>{for(let r of p(e)){let i=T(e,r);m(i).isDirectory()?n(i):/\.(ts|js)$/.test(r)&&!r.endsWith(`.d.ts`)&&t.push(i)}};n(e);let r=B(`sha256`);for(let n of t.sort())r.update(n.slice(e.length).replaceAll(`\\`,`/`)).update(`\0`).update(d(n)).update(`\0`);return xe=r.digest(`hex`),xe}const U=/* @__PURE__ */ RegExp(`^[:A-Za-z_\\u00C0-\\u00D6\\u00D8-\\u00F6\\u00F8-\\u02FF\\u0370-\\u037D\\u037F-\\u1FFF\\u200C-\\u200D\\u2070-\\u218F\\u2C00-\\u2FEF\\u3001-\\uD7FF\\uF900-\\uFDCF\\uFDF0-\\uFFFD][:A-Za-z_\\u00C0-\\u00D6\\u00D8-\\u00F6\\u00F8-\\u02FF\\u0370-\\u037D\\u037F-\\u1FFF\\u200C-\\u200D\\u2070-\\u218F\\u2C00-\\u2FEF\\u3001-\\uD7FF\\uF900-\\uFDCF\\uFDF0-\\uFFFD\\-.\\d\\u00B7\\u0300-\\u036F\\u203F-\\u2040]*$`);function Se(e,t){let n=[],r=t.exec(e);for(;r;){let i=[];i.startIndex=t.lastIndex-r[0].length;let a=r.length;for(let e=0;e<a;e++)i.push(r[e]);n.push(i),r=t.exec(e)}return n}const Ce=function(e){return U.exec(e)!=null};function W(e){return e!==void 0}const G=[`hasOwnProperty`,`toString`,`valueOf`,`__defineGetter__`,`__defineSetter__`,`__lookupGetter__`,`__lookupSetter__`],we=[`__proto__`,`constructor`,`prototype`],Te={allowBooleanAttributes:!1,unpairedTags:[]};function K(e,t){t=Object.assign({},Te,t);let n=[],r=!1,i=!1;e[0]===`﻿`&&(e=e.substr(1));for(let a=0;a<e.length;a++)if(e[a]===`<`&&e[a+1]===`?`){if(a+=2,a=Ee(e,a),a.err)return a}else if(e[a]===`<`){let o=a;if(a++,e[a]===`!`){a=De(e,a);continue}{let s=!1;e[a]===`/`&&(s=!0,a++);let c=``;for(;a<e.length&&e[a]!==`>`&&e[a]!==` `&&e[a]!==`	`&&e[a]!==`
+`&&e[a]!==`\r`;a++)c+=e[a];if(c=c.trim(),c[c.length-1]===`/`&&(c=c.substring(0,c.length-1),a--),!Ne(c)){let t;return t=c.trim().length===0?`Invalid space after '<'.`:`Tag '`+c+`' is an invalid name.`,Y(`InvalidTag`,t,Pe(e,a))}let l=Oe(e,a);if(l===!1)return Y(`InvalidAttr`,`Attributes for '`+c+`' have open quote.`,Pe(e,a));let u=l.value;if(a=l.index,u[u.length-1]===`/`){let n=a-u.length;u=u.substring(0,u.length-1);let i=ke(u,t);if(i===!0)r=!0;else return Y(i.err.code,i.err.msg,Pe(e,n+i.err.line))}else if(s){if(!l.tagClosed)return Y(`InvalidTag`,`Closing tag '`+c+`' doesn't have proper closing.`,Pe(e,a));if(u.trim().length>0)return Y(`InvalidTag`,`Closing tag '`+c+`' can't have attributes or invalid starting.`,Pe(e,o));if(n.length===0)return Y(`InvalidTag`,`Closing tag '`+c+`' has not been opened.`,Pe(e,o));{let t=n.pop();if(c!==t.tagName){let n=Pe(e,t.tagStartPos);return Y(`InvalidTag`,`Expected closing tag '`+t.tagName+`' (opened in line `+n.line+`, col `+n.col+`) instead of closing tag '`+c+`'.`,Pe(e,o))}n.length==0&&(i=!0)}}else{let s=ke(u,t);if(s!==!0)return Y(s.err.code,s.err.msg,Pe(e,a-u.length+s.err.line));if(i===!0)return Y(`InvalidXml`,`Multiple possible root nodes found.`,Pe(e,a));t.unpairedTags.indexOf(c)!==-1||n.push({tagName:c,tagStartPos:o}),r=!0}for(a++;a<e.length;a++)if(e[a]===`<`){if(e[a+1]===`!`){a++,a=De(e,a);continue}if(e[a+1]===`?`){if(a=Ee(e,++a),a.err)return a}else break}else if(e[a]===`&`){let t=je(e,a);if(t==-1)return Y(`InvalidChar`,`char '&' is not expected.`,Pe(e,a));a=t}else if(i===!0&&!q(e[a]))return Y(`InvalidXml`,`Extra text at the end`,Pe(e,a));e[a]===`<`&&a--}}else{if(q(e[a]))continue;return Y(`InvalidChar`,`char '`+e[a]+`' is not expected.`,Pe(e,a))}return r?n.length==1?Y(`InvalidTag`,`Unclosed tag '`+n[0].tagName+`'.`,Pe(e,n[0].tagStartPos)):n.length>0?Y(`InvalidXml`,`Invalid '`+JSON.stringify(n.map(e=>e.tagName),null,4).replace(/\r?\n/g,``)+`' found.`,{line:1,col:1}):!0:Y(`InvalidXml`,`Start tag expected.`,1)}function q(e){return e===` `||e===`	`||e===`
+`||e===`\r`}function Ee(e,t){let n=t;for(;t<e.length;t++)if(e[t]==`?`||e[t]==` `){let r=e.substr(n,t-n);if(t>5&&r===`xml`)return Y(`InvalidXml`,`XML declaration allowed only at the start of the document.`,Pe(e,t));if(e[t]==`?`&&e[t+1]==`>`){t++;break}continue}return t}function De(e,t){if(e.length>t+5&&e[t+1]===`-`&&e[t+2]===`-`){for(t+=3;t<e.length;t++)if(e[t]===`-`&&e[t+1]===`-`&&e[t+2]===`>`){t+=2;break}}else if(e.length>t+8&&e[t+1]===`D`&&e[t+2]===`O`&&e[t+3]===`C`&&e[t+4]===`T`&&e[t+5]===`Y`&&e[t+6]===`P`&&e[t+7]===`E`){let n=1;for(t+=8;t<e.length;t++)if(e[t]===`<`)n++;else if(e[t]===`>`&&(n--,n===0))break}else if(e.length>t+9&&e[t+1]===`[`&&e[t+2]===`C`&&e[t+3]===`D`&&e[t+4]===`A`&&e[t+5]===`T`&&e[t+6]===`A`&&e[t+7]===`[`){for(t+=8;t<e.length;t++)if(e[t]===`]`&&e[t+1]===`]`&&e[t+2]===`>`){t+=2;break}}return t}function Oe(e,t){let n=``,r=``,i=!1;for(;t<e.length;t++){if(e[t]===`"`||e[t]===`'`)r===``?r=e[t]:r!==e[t]||(r=``);else if(e[t]===`>`&&r===``){i=!0;break}n+=e[t]}return r===``&&{value:n,index:t,tagClosed:i}}function J(e){let t=[],n=e.length,r=0;for(;r<n;){let i=r;for(;r<n&&q(e[r]);)r++;if(r>=n)break;if(e[r]===`=`){r=i+1;continue}let a=e.slice(i,r),o=r;for(;r<n&&!q(e[r])&&e[r]!==`=`;)r++;let s=e.slice(o,r),c,l=r;for(;l<n&&q(e[l]);)l++;l<n&&e[l]===`=`&&(c=e.slice(r,l+1),r=l+1);let u,d,f=r;for(;f<n&&q(e[f]);)f++;if(f<n&&(e[f]===`"`||e[f]===`'`)){let t=f+1,n=e.indexOf(e[f],t);n!==-1&&(u=e[f],d=e.slice(t,n),r=n+1)}let p={startIndex:i};p[1]=a,p[2]=s,p[3]=c,p[4]=u!==void 0||void 0,p[5]=u,p[6]=d,t.push(p)}return t}function ke(e,t){let n=J(e),r={};for(let e=0;e<n.length;e++){if(n[e][1].length===0)return Y(`InvalidAttr`,`Attribute '`+n[e][2]+`' has no space in starting.`,Fe(n[e]));if(n[e][3]!==void 0&&n[e][4]===void 0)return Y(`InvalidAttr`,`Attribute '`+n[e][2]+`' is without value.`,Fe(n[e]));if(n[e][3]===void 0&&!t.allowBooleanAttributes)return Y(`InvalidAttr`,`boolean attribute '`+n[e][2]+`' is not allowed.`,Fe(n[e]));let i=n[e][2];if(!Me(i))return Y(`InvalidAttr`,`Attribute '`+i+`' is an invalid name.`,Fe(n[e]));if(!Object.prototype.hasOwnProperty.call(r,i))r[i]=1;else return Y(`InvalidAttr`,`Attribute '`+i+`' is repeated.`,Fe(n[e]))}return!0}function Ae(e,t){let n=/\d/;for(e[t]===`x`&&(t++,n=/[\da-fA-F]/);t<e.length;t++){if(e[t]===`;`)return t;if(!e[t].match(n))break}return-1}function je(e,t){if(t++,e[t]===`;`)return-1;if(e[t]===`#`)return t++,Ae(e,t);let n=0;for(;t<e.length;t++,n++)if(!(e[t].match(/\w/)&&n<20)){if(e[t]===`;`)break;return-1}return t}function Y(e,t,n){return{err:{code:e,msg:t,line:n.line||n,col:n.col}}}function Me(e){return Ce(e)}function Ne(e){return Ce(e)}function Pe(e,t){let n=e.substring(0,t).split(/\r?\n/);return{line:n.length,col:n[n.length-1].length+1}}function Fe(e){return e.startIndex+e[1].length}const Ie={cent:`¢`,pound:`£`,curren:`¤`,yen:`¥`,euro:`€`,dollar:`$`,fnof:`ƒ`,inr:`₹`,af:`؋`,birr:`ብር`,peso:`₱`,rub:`₽`,won:`₩`,yuan:`¥`,cedil:`¸`},Le={amp:`&`,apos:`'`,gt:`>`,lt:`<`,quot:`"`},Re={nbsp:`\xA0`,copy:`©`,reg:`®`,trade:`™`,mdash:`—`,ndash:`–`,hellip:`…`,laquo:`«`,raquo:`»`,lsquo:`‘`,rsquo:`’`,ldquo:`“`,rdquo:`”`,bull:`•`,para:`¶`,sect:`§`,deg:`°`,frac12:`½`,frac14:`¼`,frac34:`¾`},ze=Object.freeze({ALLOW:`allow`,BLOCK:`block`,THROW:`throw`}),Be=/* @__PURE__ */ new Set(`!?\\\\/[]$%{}^&*()<>|+`);function Ve(e){if(e[0]===`#`)throw Error(`[EntityReplacer] Invalid character '#' in entity name: "${e}"`);for(let t of e)if(Be.has(t))throw Error(`[EntityReplacer] Invalid character '${t}' in entity name: "${e}"`);return e}function He(...e){let t=Object.create(null);for(let n of e)if(n)for(let e of Object.keys(n)){let r=n[e];if(typeof r==`string`)t[e]=r;else if(r&&typeof r==`object`&&r.val!==void 0){let n=r.val;typeof n==`string`&&(t[e]=n)}}return t}const Ue=`external`,We=`base`;function Ge(e){return!e||e===Ue?/* @__PURE__ */ new Set([Ue]):e===`all`?/* @__PURE__ */ new Set([`all`]):e===We?/* @__PURE__ */ new Set([We]):Array.isArray(e)?new Set(e):/* @__PURE__ */ new Set([Ue])}const Ke=Object.freeze({allow:0,leave:1,remove:2,throw:3}),qe=/* @__PURE__ */ new Set([9,10,13]);function Je(e){if(!e)return{xmlVersion:1,onLevel:Ke.allow,nullLevel:Ke.remove};let t=e.xmlVersion===1.1?1.1:1,n=Ke[e.onNCR]??Ke.allow,r=Ke[e.nullNCR]??Ke.remove;return{xmlVersion:t,onLevel:n,nullLevel:Math.max(r,Ke.remove)}}var Ye=class{constructor(e={}){this._limit=e.limit||{},this._maxTotalExpansions=this._limit.maxTotalExpansions||0,this._maxExpandedLength=this._limit.maxExpandedLength||0,this._postCheck=typeof e.postCheck==`function`?e.postCheck:e=>e,this._limitTiers=Ge(this._limit.applyLimitsTo??Ue),this._numericAllowed=e.numericAllowed??!0,this._baseMap=He(Le,e.namedEntities||null),this._externalMap=Object.create(null),this._inputMap=Object.create(null),this._totalExpansions=0,this._expandedLength=0,this._removeSet=new Set(e.remove&&Array.isArray(e.remove)?e.remove:[]),this._leaveSet=new Set(e.leave&&Array.isArray(e.leave)?e.leave:[]);let t=Je(e.ncr);this._ncrXmlVersion=t.xmlVersion,this._ncrOnLevel=t.onLevel,this._ncrNullLevel=t.nullLevel,this._onExternalEntity=typeof e.onExternalEntity==`function`?e.onExternalEntity:null,this._onInputEntity=typeof e.onInputEntity==`function`?e.onInputEntity:null}_applyRegistrationHook(e,t,n,r){if(!e)return!0;let i=e(t,n);if(i===ze.BLOCK)return!1;if(i===ze.THROW)throw Error(`[EntityDecoder] Registration of ${r} entity "&${t};" was rejected by hook`);return!0}setExternalEntities(e){if(e)for(let t of Object.keys(e))Ve(t);if(!this._onExternalEntity){this._externalMap=He(e);return}let t=He(e),n=Object.create(null);for(let[e,r]of Object.entries(t))this._applyRegistrationHook(this._onExternalEntity,e,r,`external`)&&(n[e]=r);this._externalMap=n}addExternalEntity(e,t){Ve(e),typeof t==`string`&&t.indexOf(`&`)===-1&&this._applyRegistrationHook(this._onExternalEntity,e,t,`external`)&&(this._externalMap[e]=t)}addInputEntities(e){if(this._totalExpansions=0,this._expandedLength=0,!this._onInputEntity){this._inputMap=He(e);return}let t=He(e),n=Object.create(null);for(let[e,r]of Object.entries(t))this._applyRegistrationHook(this._onInputEntity,e,r,`input`)&&(n[e]=r);this._inputMap=n}reset(){return this._inputMap=Object.create(null),this._totalExpansions=0,this._expandedLength=0,this}setXmlVersion(e){this._ncrXmlVersion=e===1.1?1.1:1}decode(e){if(typeof e!=`string`||e.length===0||e.indexOf(`&`)===-1)return e;let t=e,n=[],r=e.length,i=0,a=0,o=this._maxTotalExpansions>0,s=this._maxExpandedLength>0,c=o||s;for(;a<r;){if(e.charCodeAt(a)!==38){a++;continue}let t=a+1;for(;t<r&&e.charCodeAt(t)!==59&&t-a<=32;)t++;if(t>=r||e.charCodeAt(t)!==59){a++;continue}let l=e.slice(a+1,t);if(l.length===0){a++;continue}let u,d;if(this._removeSet.has(l))u=``,d===void 0&&(d=Ue);else if(this._leaveSet.has(l)){a++;continue}else if(l.charCodeAt(0)===35){let e=this._resolveNCR(l);if(e===void 0){a++;continue}u=e,d=We}else{let e=this._resolveName(l);u=e?.value,d=e?.tier}if(u===void 0)a++;else if(a>i&&n.push(e.slice(i,a)),n.push(u),i=t+1,a=i,c&&this._tierCounts(d)){if(o&&(this._totalExpansions++,this._totalExpansions>this._maxTotalExpansions))throw Error(`[EntityReplacer] Entity expansion count limit exceeded: ${this._totalExpansions} > ${this._maxTotalExpansions}`);if(s){let e=u.length-(l.length+2);if(e>0&&(this._expandedLength+=e,this._expandedLength>this._maxExpandedLength))throw Error(`[EntityReplacer] Expanded content length limit exceeded: ${this._expandedLength} > ${this._maxExpandedLength}`)}}}i<r&&n.push(e.slice(i));let l=n.length===0?e:n.join(``);return this._postCheck(l,t)}_tierCounts(e){return this._limitTiers.has(`all`)?!0:this._limitTiers.has(e)}_resolveName(e){if(e in this._inputMap)return{value:this._inputMap[e],tier:Ue};if(e in this._externalMap)return{value:this._externalMap[e],tier:Ue};if(e in this._baseMap)return{value:this._baseMap[e],tier:We}}_classifyNCR(e){return e===0?this._ncrNullLevel:e>=55296&&e<=57343||this._ncrXmlVersion===1&&e>=1&&e<=31&&!qe.has(e)?Ke.remove:-1}_applyNCRAction(e,t,n){switch(e){case Ke.allow:return String.fromCodePoint(n);case Ke.remove:return``;case Ke.leave:return;case Ke.throw:throw Error(`[EntityDecoder] Prohibited numeric character reference &${t}; (U+${n.toString(16).toUpperCase().padStart(4,`0`)})`);default:return String.fromCodePoint(n)}}_resolveNCR(e){let t=e.charCodeAt(1),n;if(n=t===120||t===88?parseInt(e.slice(2),16):parseInt(e.slice(1),10),Number.isNaN(n)||n<0||n>1114111)return;let r=this._classifyNCR(n);if(!this._numericAllowed&&r<Ke.remove)return;let i=r===-1?this._ncrOnLevel:Math.max(this._ncrOnLevel,r);return this._applyNCRAction(i,e,n)}};const Xe=e=>G.includes(e)?`__`+e:e,Ze={preserveOrder:!1,attributeNamePrefix:`@_`,attributesGroupName:!1,textNodeName:`#text`,ignoreAttributes:!0,removeNSPrefix:!1,allowBooleanAttributes:!1,parseTagValue:!0,parseAttributeValue:!1,trimValues:!0,cdataPropName:!1,numberParseOptions:{hex:!0,leadingZeros:!0,eNotation:!0,unicode:!1},tagValueProcessor:function(e,t){return t},attributeValueProcessor:function(e,t){return t},stopNodes:[],alwaysCreateTextNode:!1,isArray:()=>!1,commentPropName:!1,unpairedTags:[],processEntities:!0,htmlEntities:!1,entityDecoder:null,ignoreDeclaration:!1,ignorePiTags:!1,transformTagName:!1,transformAttributeName:!1,updateTag:function(e,t,n){return e},captureMetaData:!1,maxNestedTags:100,strictReservedNames:!0,jPath:!0,onDangerousProperty:Xe};function Qe(e,t){if(typeof e!=`string`)return;let n=e.toLowerCase();if(G.some(e=>n===e.toLowerCase())||we.some(e=>n===e.toLowerCase()))throw Error(`[SECURITY] Invalid ${t}: "${e}" is a reserved JavaScript keyword that could cause prototype pollution`)}function $e(e,t){return typeof e==`boolean`?{enabled:e,maxEntitySize:1e4,maxExpansionDepth:1e4,maxTotalExpansions:1/0,maxExpandedLength:1e5,maxEntityCount:1e3,allowedTags:null,tagFilter:null,appliesTo:`all`}:typeof e==`object`&&e?{enabled:e.enabled!==!1,maxEntitySize:Math.max(1,e.maxEntitySize??1e4),maxExpansionDepth:Math.max(1,e.maxExpansionDepth??1e4),maxTotalExpansions:Math.max(1,e.maxTotalExpansions??1/0),maxExpandedLength:Math.max(1,e.maxExpandedLength??1e5),maxEntityCount:Math.max(1,e.maxEntityCount??1e3),allowedTags:e.allowedTags??null,tagFilter:e.tagFilter??null,appliesTo:e.appliesTo??`all`}:$e(!0)}const et=function(e){let t=Object.assign({},Ze,e),n=[{value:t.attributeNamePrefix,name:`attributeNamePrefix`},{value:t.attributesGroupName,name:`attributesGroupName`},{value:t.textNodeName,name:`textNodeName`},{value:t.cdataPropName,name:`cdataPropName`},{value:t.commentPropName,name:`commentPropName`}];for(let{value:e,name:t}of n)e&&Qe(e,t);return t.onDangerousProperty===null&&(t.onDangerousProperty=Xe),t.processEntities=$e(t.processEntities,t.htmlEntities),t.unpairedTagsSet=new Set(t.unpairedTags),t.stopNodes&&Array.isArray(t.stopNodes)&&(t.stopNodes=t.stopNodes.map(e=>typeof e==`string`&&e.startsWith(`*.`)?`..`+e.substring(2):e)),t};let tt;tt=typeof Symbol==`function`?Symbol(`XML Node Metadata`):`@@xmlMetadata`;var nt=class{constructor(e){this.tagname=e,this.child=[],this[`:@`]=Object.create(null)}add(e,t){e===`__proto__`&&(e=`#__proto__`),this.child.push({[e]:t})}addChild(e,t){e.tagname===`__proto__`&&(e.tagname=`#__proto__`),e[`:@`]&&Object.keys(e[`:@`]).length>0?this.child.push({[e.tagname]:e.child,":@":e[`:@`]}):this.child.push({[e.tagname]:e.child}),this.addStartIndex(t)}addStartIndex(e){e!==void 0&&(this.child[this.child.length-1][tt]={startIndex:e})}addEndIndex(e){let t=this.child[this.child.length-1];t!==void 0&&t[tt]!==void 0&&t[tt].endIndex===void 0&&(t[tt].endIndex=e)}static getMetaDataSymbol(){return tt}};const rt=(e,t,n=``)=>{let r=`[${e.replace(`:`,``)}][${t.replace(`:`,``)}]*`;return{name:RegExp(`^[${e}][${t}]*$`,n),ncName:RegExp(`^${r}$`,n),qName:RegExp(`^${r}(?::${r})?$`,n),nmToken:RegExp(`^[${t}]+$`,n),nmTokens:RegExp(`^[${t}]+(?:\\s+[${t}]+)*$`,n)}},it=rt(`:A-Za-z_À-ÖØ-öø-˿Ͱ-ͽͿ-҆҈-῿‌-‍⁰-↏Ⰰ-⿯、-퟿豈-﷏ﷰ-�`,`:A-Za-z_À-ÖØ-öø-˿Ͱ-ͽͿ-҆҈-῿‌-‍⁰-↏Ⰰ-⿯、-퟿豈-﷏ﷰ-�\\-\\.\\d·̀-ͯ‿-⁀`),at=rt(`:A-Za-z_À-˿Ͱ-ͽͿ-҆҈-῿‌-‍⁰-↏Ⰰ-⿯、-퟿豈-﷏ﷰ-�𐀀-󯿿`,`:A-Za-z_À-˿Ͱ-ͽͿ-҆҈-῿‌-‍⁰-↏Ⰰ-⿯、-퟿豈-﷏ﷰ-�𐀀-󯿿\\-\\.\\d·̀-ͯ҇‿-⁀`,`u`),ot=rt(`:A-Za-z_`,`:A-Za-z_\\-\\.\\d`),st=(e=`1.0`,t=!1)=>t?ot:e===`1.1`?at:it,ct=(e,{xmlVersion:t=`1.0`,asciiOnly:n=!1}={})=>st(t,n).qName.test(e);var lt=class{constructor(e,t){this.suppressValidationErr=!e,this.options=e,this.xmlVersion=t||1}setXmlVersion(e=1){this.xmlVersion=e}readDocType(e,t){let n=Object.create(null),r=0;if(e[t+3]===`O`&&e[t+4]===`C`&&e[t+5]===`T`&&e[t+6]===`Y`&&e[t+7]===`P`&&e[t+8]===`E`){t+=9;let i=1,a=!1,o=!1,s=null,c=``;for(;t<e.length;t++)if(s!==null)e[t]===s&&(s=null),c+=e[t];else if(!a&&!o&&(e[t]===`"`||e[t]===`'`))s=e[t],c+=e[t];else if(e[t]===`<`&&!o){if(a&&dt(e,`!ENTITY`,t)){t+=7;let i,a;if([i,a,t]=this.readEntityExp(e,t+1,this.suppressValidationErr),a.indexOf(`&`)===-1){if(this.options.enabled!==!1&&this.options.maxEntityCount!=null&&r>=this.options.maxEntityCount)throw Error(`Entity count (${r+1}) exceeds maximum allowed (${this.options.maxEntityCount})`);n[i]=a,r++}}else if(a&&dt(e,`!ELEMENT`,t)){t+=8;let{index:n}=this.readElementExp(e,t+1);t=n}else if(a&&dt(e,`!ATTLIST`,t))t+=8;else if(a&&dt(e,`!NOTATION`,t)){t+=9;let{index:n}=this.readNotationExp(e,t+1,this.suppressValidationErr);t=n}else if(dt(e,`!--`,t))o=!0;else throw Error(`Invalid DOCTYPE`);i++,c=``}else if(e[t]===`>`){if(o?e[t-1]===`-`&&e[t-2]===`-`&&(o=!1,i--):i--,i===0)break}else e[t]===`[`?a=!0:c+=e[t];if(s!==null||i!==0)throw Error(`Unclosed DOCTYPE`)}else throw Error(`Invalid Tag instead of DOCTYPE`);return{entities:n,i:t}}readEntityExp(e,t){t=ut(e,t);let n=t;for(;t<e.length&&!/\s/.test(e[t])&&e[t]!==`"`&&e[t]!==`'`;)t++;let r=e.substring(n,t);if(ft(r,{xmlVersion:this.xmlVersion}),t=ut(e,t),!this.suppressValidationErr){if(e.substring(t,t+6).toUpperCase()===`SYSTEM`)throw Error(`External entities are not supported`);if(e[t]===`%`)throw Error(`Parameter entities are not supported`)}let i=``;if([t,i]=this.readIdentifierVal(e,t,`entity`),this.options.enabled!==!1&&this.options.maxEntitySize!=null&&i.length>this.options.maxEntitySize)throw Error(`Entity "${r}" size (${i.length}) exceeds maximum allowed size (${this.options.maxEntitySize})`);return t--,[r,i,t]}readNotationExp(e,t){t=ut(e,t);let n=t;for(;t<e.length&&!/\s/.test(e[t]);)t++;let r=e.substring(n,t);!this.suppressValidationErr&&ft(r,{xmlVersion:this.xmlVersion}),t=ut(e,t);let i=e.substring(t,t+6).toUpperCase();if(!this.suppressValidationErr&&i!==`SYSTEM`&&i!==`PUBLIC`)throw Error(`Expected SYSTEM or PUBLIC, found "${i}"`);t+=i.length,t=ut(e,t);let a=null,o=null;if(i===`PUBLIC`)[t,a]=this.readIdentifierVal(e,t,`publicIdentifier`),t=ut(e,t),(e[t]===`"`||e[t]===`'`)&&([t,o]=this.readIdentifierVal(e,t,`systemIdentifier`));else if(i===`SYSTEM`&&([t,o]=this.readIdentifierVal(e,t,`systemIdentifier`),!this.suppressValidationErr&&!o))throw Error(`Missing mandatory system identifier for SYSTEM notation`);return{notationName:r,publicIdentifier:a,systemIdentifier:o,index:--t}}readIdentifierVal(e,t,n){let r=``,i=e[t];if(i!==`"`&&i!==`'`)throw Error(`Expected quoted string, found "${i}"`);t++;let a=t;for(;t<e.length&&e[t]!==i;)t++;if(r=e.substring(a,t),e[t]!==i)throw Error(`Unterminated ${n} value`);return t++,[t,r]}readElementExp(e,t){t=ut(e,t);let n=t;for(;t<e.length&&!/\s/.test(e[t]);)t++;let r=e.substring(n,t);if(!this.suppressValidationErr&&!ct(r,{xmlVersion:this.xmlVersion}))throw Error(`Invalid element name: "${r}"`);t=ut(e,t);let i=``;if(e[t]===`E`&&dt(e,`MPTY`,t))t+=4;else if(e[t]===`A`&&dt(e,`NY`,t))t+=2;else if(e[t]===`(`){t++;let n=t;for(;t<e.length&&e[t]!==`)`;)t++;if(i=e.substring(n,t),e[t]!==`)`)throw Error(`Unterminated content model`)}else if(!this.suppressValidationErr)throw Error(`Invalid Element Expression, found "${e[t]}"`);return{elementName:r,contentModel:i.trim(),index:t}}readAttlistExp(e,t){t=ut(e,t);let n=t;for(;t<e.length&&!/\s/.test(e[t]);)t++;let r=e.substring(n,t);for(ft(r,{xmlVersion:this.xmlVersion}),t=ut(e,t),n=t;t<e.length&&!/\s/.test(e[t]);)t++;let i=e.substring(n,t);if(!ft(i,{xmlVersion:this.xmlVersion}))throw Error(`Invalid attribute name: "${i}"`);t=ut(e,t);let a=``;if(e.substring(t,t+8).toUpperCase()===`NOTATION`){if(a=`NOTATION`,t+=8,t=ut(e,t),e[t]!==`(`)throw Error(`Expected '(', found "${e[t]}"`);t++;let n=[];for(;t<e.length&&e[t]!==`)`;){let r=t;for(;t<e.length&&e[t]!==`|`&&e[t]!==`)`;)t++;let i=e.substring(r,t);if(i=i.trim(),!ft(i,{xmlVersion:this.xmlVersion}))throw Error(`Invalid notation name: "${i}"`);n.push(i),e[t]===`|`&&(t++,t=ut(e,t))}if(e[t]!==`)`)throw Error(`Unterminated list of notations`);t++,a+=` (`+n.join(`|`)+`)`}else{let n=t;for(;t<e.length&&!/\s/.test(e[t]);)t++;if(a+=e.substring(n,t),!this.suppressValidationErr&&![`CDATA`,`ID`,`IDREF`,`IDREFS`,`ENTITY`,`ENTITIES`,`NMTOKEN`,`NMTOKENS`].includes(a.toUpperCase()))throw Error(`Invalid attribute type: "${a}"`)}t=ut(e,t);let o=``;return e.substring(t,t+8).toUpperCase()===`#REQUIRED`?(o=`#REQUIRED`,t+=8):e.substring(t,t+7).toUpperCase()===`#IMPLIED`?(o=`#IMPLIED`,t+=7):[t,o]=this.readIdentifierVal(e,t,`ATTLIST`),{elementName:r,attributeName:i,attributeType:a,defaultValue:o,index:t}}};const ut=(e,t)=>{for(;t<e.length&&/\s/.test(e[t]);)t++;return t};function dt(e,t,n){for(let r=0;r<t.length;r++)if(t[r]!==e[n+r+1])return!1;return!0}function ft(e,t){if(ct(e,{xmlVersion:t}))return e;throw Error(`Invalid entity name ${e}`)}const pt=[48,1632,1776,2406,2534,2662,2790,2918,3046,3174,3302,3430,3558,3664,3792,3872,4160,4240,6112,6160,6470,6608,6784,6800,6992,7088,7232,7248,65296,120782,120792,120802,120812,120822,66720,68912,69734,69872,69942,70096,70384,70736,70864,71248,71360,71472,71904,72016,72688,72784,73040,73120,73552,92768,92864,93008,123200,123632,124144,125264,130032],mt=/* @__PURE__ */ new Map,ht=1632,gt=(/* @__PURE__ */ new Uint8Array(63904)).fill(255);for(let e of pt)for(let t=0;t<10;t++){let n=e+t;n<=65535?gt[n-ht]=t:mt.set(n,t)}const _t=/* @__PURE__ */ new Set([8722,65293,65123]);function vt(e){if(typeof e!=`string`)return e;let t=e.length;if(t===0)return e;let n=-1;for(let r=0;r<t;r++){let i=e.charCodeAt(r);if(!(i>=48&&i<=57||i===45)){if(i<1632){if(_t.has(i)){n=r;break}}else if(i>=55296&&i<=56319){if(r+1<t){let t=e.charCodeAt(r+1);if(t>=56320&&t<=57343){let e=65536+(i-55296<<10)+(t-56320);if(mt.has(e)){n=r;break}}}}else if(gt[i-1632]!==255||_t.has(i)){n=r;break}}}if(n===-1)return e;let r=[];n>0&&r.push(e.slice(0,n));for(let i=n;i<t;i++){let n=e.charCodeAt(i);if(n>=48&&n<=57||n===45){r.push(e[i]);continue}if(n<1632){r.push(_t.has(n)?`-`:e[i]);continue}if(n>=55296&&n<=56319){if(i+1<t){let t=e.charCodeAt(i+1);if(t>=56320&&t<=57343){let e=65536+(n-55296<<10)+(t-56320),a=mt.get(e);if(a!==void 0){r.push(String.fromCharCode(a+48)),i++;continue}}}r.push(e[i]);continue}if(_t.has(n)){r.push(`-`);continue}let a=gt[n-ht];r.push(a===255?e[i]:String.fromCharCode(a+48))}return r.join(``)}const yt=/^[-+]?0x[a-fA-F0-9]+$/,bt=/^0b[01]+$/,xt=/^0o[0-7]+$/,St=/^([\-\+])?(0*)([0-9]*(\.[0-9]*)?)$/,Ct={hex:!0,binary:!1,octal:!1,leadingZeros:!0,decimalPoint:`.`,eNotation:!0,infinity:`original`,unicode:!1};function wt(e,t={}){if(t=Object.assign({},Ct,t),!e||typeof e!=`string`)return e;let n=e.trim();if(n.length===0||t.skipLike!==void 0&&t.skipLike.test(n))return e;if(n===`0`||t.unicode&&(n=vt(n),n===`0`))return 0;if(t.hex&&yt.test(n))return Ot(n,16);if(t.binary&&bt.test(n))return Ot(n,2);if(t.octal&&xt.test(n))return Ot(n,8);if(!isFinite(n)){let r=Number(n);return Number.isNaN(r)?e:kt(e,r,t)}if(n.includes(`e`)||n.includes(`E`))return Et(e,n,t);{let r=St.exec(n);if(r){let i=r[1]||``,a=r[2],o=Dt(r[3]),s=i?n[a.length+1]===`.`:n[a.length]===`.`;if(!t.leadingZeros&&(a.length>1||a.length===1&&!s))return e;{let r=Number(n),s=String(r);if(r===0)return r;if(s.search(/[eE]/)!==-1)return t.eNotation?r:e;if(n.indexOf(`.`)!==-1)return s===`0`||s===o||s===`${i}${o}`?r:e;let c=a?o:n;return a?c===s||i+c===s?r:e:c===s||c===i+s?r:e}}return e}}const Tt=/^([-+])?(0*)(\d*(\.\d*)?[eE][-\+]?\d+)$/;function Et(e,t,n){if(!n.eNotation)return e;let r=t.match(Tt);if(r){let i=r[1]||``,a=r[3].indexOf(`e`)===-1?`E`:`e`,o=r[2],s=i?t[o.length+1]===a:t[o.length]===a;return o.length>1&&s?e:o.length===1&&(r[3].startsWith(`.${a}`)||r[3][0]===a)?Number(t):o.length>0?n.leadingZeros&&!s?Number(t):e:Number(t)}return e}function Dt(e){if(e&&e.indexOf(`.`)!==-1){let t=e.length;for(;t>0&&e.charCodeAt(t-1)===48;)t--;return e=e.slice(0,t),e===`.`?e=`0`:e[0]===`.`?e=`0`+e:e[e.length-1]===`.`&&(e=e.substring(0,e.length-1)),e}return e}function Ot(e,t){let n=e.trim();if((t===2||t===8)&&(e=n.substring(2)),parseInt)return parseInt(e,t);if(Number.parseInt)return Number.parseInt(e,t);if(window&&window.parseInt)return window.parseInt(e,t);throw Error(`parseInt, Number.parseInt, window.parseInt are not supported`)}function kt(e,t,n){let r=t===1/0;switch(n.infinity.toLowerCase()){case`null`:return null;case`infinity`:return t;case`string`:return r?`Infinity`:`-Infinity`;default:return e}}function At(e){return typeof e==`function`?e:Array.isArray(e)?t=>{for(let n of e)if(typeof n==`string`&&t===n||n instanceof RegExp&&n.test(t))return!0}:()=>!1}var jt=class{constructor(e,t={},n){this.pattern=e,this.separator=t.separator||`.`,this.segments=this._parse(e),this.data=n,this._hasDeepWildcard=this.segments.some(e=>e.type===`deep-wildcard`),this._hasAttributeCondition=this.segments.some(e=>e.attrName!==void 0),this._hasPositionSelector=this.segments.some(e=>e.position!==void 0)}_parse(e){let t=[],n=0,r=``;for(;n<e.length;)e[n]===this.separator?n+1<e.length&&e[n+1]===this.separator?(r.trim()&&(t.push(this._parseSegment(r.trim())),r=``),t.push({type:`deep-wildcard`}),n+=2):(r.trim()&&t.push(this._parseSegment(r.trim())),r=``,n++):(r+=e[n],n++);return r.trim()&&t.push(this._parseSegment(r.trim())),t}_parseSegment(e){let t={type:`tag`},n=null,r=e,i=e.match(/^([^\[]+)(\[[^\]]*\])(.*)$/);if(i&&(r=i[1]+i[3],i[2])){let e=i[2].slice(1,-1);e&&(n=e)}let a,o=r;if(r.includes(`::`)){let t=r.indexOf(`::`);if(a=r.substring(0,t).trim(),o=r.substring(t+2).trim(),!a)throw Error(`Invalid namespace in pattern: ${e}`)}let s,c=null;if(o.includes(`:`)){let e=o.lastIndexOf(`:`),t=o.substring(0,e).trim(),n=o.substring(e+1).trim();[`first`,`last`,`odd`,`even`].includes(n)||/^nth\(\d+\)$/.test(n)?(s=t,c=n):s=o}else s=o;if(!s)throw Error(`Invalid segment pattern: ${e}`);if(t.tag=s,a&&(t.namespace=a),n){if(n.includes(`=`)){let e=n.indexOf(`=`);t.attrName=n.substring(0,e).trim(),t.attrValue=n.substring(e+1).trim()}else t.attrName=n.trim()}if(c){let e=c.match(/^nth\((\d+)\)$/);e?(t.position=`nth`,t.positionValue=parseInt(e[1],10)):t.position=c}return t}get length(){return this.segments.length}hasDeepWildcard(){return this._hasDeepWildcard}hasAttributeCondition(){return this._hasAttributeCondition}hasPositionSelector(){return this._hasPositionSelector}toString(){return this.pattern}},Mt=class{constructor(){this._byDepthAndTag=/* @__PURE__ */ new Map,this._wildcardByDepth=/* @__PURE__ */ new Map,this._deepWildcards=[],this._deepByTerminalTag=/* @__PURE__ */ new Map,this._patterns=/* @__PURE__ */ new Set,this._sealed=!1}add(e){if(this._sealed)throw TypeError(`ExpressionSet is sealed. Create a new ExpressionSet to add more expressions.`);if(this._patterns.has(e.pattern))return this;if(this._patterns.add(e.pattern),e.hasDeepWildcard()){let t=e.segments[e.segments.length-1];if(t&&t.type!==`deep-wildcard`&&t.tag!==`*`){let n=t.tag;this._deepByTerminalTag.has(n)||this._deepByTerminalTag.set(n,[]),this._deepByTerminalTag.get(n).push(e)}else this._deepWildcards.push(e);return this}let t=e.length,n=e.segments[e.segments.length-1]?.tag;if(!n||n===`*`)this._wildcardByDepth.has(t)||this._wildcardByDepth.set(t,[]),this._wildcardByDepth.get(t).push(e);else{let r=`${t}:${n}`;this._byDepthAndTag.has(r)||this._byDepthAndTag.set(r,[]),this._byDepthAndTag.get(r).push(e)}return this}addAll(e){for(let t of e)this.add(t);return this}has(e){return this._patterns.has(e.pattern)}get size(){return this._patterns.size}seal(){return this._sealed=!0,this}get isSealed(){return this._sealed}matchesAny(e){return this.findMatch(e)!==null}findMatch(e){let t=e.getDepth(),n=e.getCurrentTag(),r=`${t}:${n}`,i=this._byDepthAndTag.get(r);if(i){for(let t=0;t<i.length;t++)if(e.matches(i[t]))return i[t]}let a=this._wildcardByDepth.get(t);if(a){for(let t=0;t<a.length;t++)if(e.matches(a[t]))return a[t]}let o=this._deepByTerminalTag.get(n);if(o){for(let t=0;t<o.length;t++)if(e.matches(o[t]))return o[t]}for(let t=0;t<this._deepWildcards.length;t++)if(e.matches(this._deepWildcards[t]))return this._deepWildcards[t];return null}},Nt=class{constructor(e){this._matcher=e}get separator(){return this._matcher.separator}getCurrentTag(){let e=this._matcher.path;return e.length>0?e[e.length-1].tag:void 0}getCurrentNamespace(){let e=this._matcher.path;return e.length>0?e[e.length-1].namespace:void 0}getAttrValue(e){let t=this._matcher.path;if(t.length!==0)return t[t.length-1].values?.[e]}hasAttr(e){let t=this._matcher.path;if(t.length===0)return!1;let n=t[t.length-1];return n.values!==void 0&&e in n.values}getAnyParentAttr(e){return this._matcher.getAnyParentAttr(e)}hasAnyParentAttr(e){return this._matcher.hasAnyParentAttr(e)}getPosition(){let e=this._matcher.path;return e.length===0?-1:e[e.length-1].position??0}getCounter(){let e=this._matcher.path;return e.length===0?-1:e[e.length-1].counter??0}getIndex(){return this.getPosition()}getDepth(){return this._matcher.path.length}toString(e,t=!0){return this._matcher.toString(e,t)}toArray(){return this._matcher.path.map(e=>e.tag)}matches(e){return this._matcher.matches(e)}matchesAny(e){return e.matchesAny(this._matcher)}},Pt=class{constructor(e={}){this.separator=e.separator||`.`,this.path=[],this.siblingStacks=[],this._pathStringCache=null,this._view=new Nt(this),this._keptAttrs=[]}push(e,t=null,n=null,r=null){this._pathStringCache=null,this.path.length>0&&(this.path[this.path.length-1].values=void 0);let i=this.path.length,a=this.siblingStacks[i];a||(a={counts:/* @__PURE__ */ new Map,total:0},this.siblingStacks[i]=a);let o=n?`${n}:${e}`:e,s=a.counts.get(o)||0,c=a.total;a.counts.set(o,s+1),a.total++;let l={tag:e,position:c,counter:s};n!=null&&(l.namespace=n),t!=null&&(l.values=t),this.path.push(l);let u=this.path.length,d=r===null?null:r.keep;if(d!=null&&d.length>0&&t)for(let e=0;e<d.length;e++){let n=d[e];t[n]!==void 0&&this._keptAttrs.push({depth:u,name:n,value:t[n]})}}pop(){if(this.path.length===0)return;this._pathStringCache=null;let e=this.path.pop();this.siblingStacks.length>this.path.length+1&&(this.siblingStacks.length=this.path.length+1);let t=this.path.length+1;for(;this._keptAttrs.length>0&&this._keptAttrs[this._keptAttrs.length-1].depth>=t;)this._keptAttrs.pop();return e}updateCurrent(e){if(this.path.length>0){let t=this.path[this.path.length-1];e!=null&&(t.values=e)}}getCurrentTag(){return this.path.length>0?this.path[this.path.length-1].tag:void 0}getCurrentNamespace(){return this.path.length>0?this.path[this.path.length-1].namespace:void 0}getAttrValue(e){if(this.path.length!==0)return this.path[this.path.length-1].values?.[e]}hasAttr(e){if(this.path.length===0)return!1;let t=this.path[this.path.length-1];return t.values!==void 0&&e in t.values}getAnyParentAttr(e){let t=this._keptAttrs;for(let n=t.length-1;n>=0;n--)if(t[n].name===e)return t[n].value}hasAnyParentAttr(e){let t=this._keptAttrs;for(let n=t.length-1;n>=0;n--)if(t[n].name===e)return!0;return!1}getPosition(){return this.path.length===0?-1:this.path[this.path.length-1].position??0}getCounter(){return this.path.length===0?-1:this.path[this.path.length-1].counter??0}getIndex(){return this.getPosition()}getDepth(){return this.path.length}toString(e,t=!0){let n=e||this.separator;if(n===this.separator&&t===!0){if(this._pathStringCache!==null)return this._pathStringCache;let e=this.path.map(e=>e.namespace?`${e.namespace}:${e.tag}`:e.tag).join(n);return this._pathStringCache=e,e}return this.path.map(e=>t&&e.namespace?`${e.namespace}:${e.tag}`:e.tag).join(n)}toArray(){return this.path.map(e=>e.tag)}reset(){this._pathStringCache=null,this.path=[],this.siblingStacks=[],this._keptAttrs=[]}matches(e){let t=e.segments;return t.length===0?!1:e.hasDeepWildcard()?this._matchWithDeepWildcard(t):this._matchSimple(t)}_matchSimple(e){if(this.path.length!==e.length)return!1;for(let t=0;t<e.length;t++)if(!this._matchSegment(e[t],this.path[t],t===this.path.length-1))return!1;return!0}_matchWithDeepWildcard(e){let t=this.path.length-1,n=e.length-1;for(;n>=0&&t>=0;){let r=e[n];if(r.type===`deep-wildcard`){if(n--,n<0)return!0;let r=e[n],i=!1;for(let e=t;e>=0;e--)if(this._matchSegment(r,this.path[e],e===this.path.length-1)){t=e-1,n--,i=!0;break}if(!i)return!1}else{if(!this._matchSegment(r,this.path[t],t===this.path.length-1))return!1;t--,n--}}return n<0}_matchSegment(e,t,n){if(e.tag!==`*`&&e.tag!==t.tag||e.namespace!==void 0&&e.namespace!==`*`&&e.namespace!==t.namespace||e.attrName!==void 0&&(!n||!t.values||!(e.attrName in t.values)||e.attrValue!==void 0&&String(t.values[e.attrName])!==String(e.attrValue)))return!1;if(e.position!==void 0){if(!n)return!1;let r=t.counter??0;if(e.position===`first`&&r!==0||e.position===`odd`&&r%2!=1||e.position===`even`&&r%2!=0||e.position===`nth`&&r!==e.positionValue)return!1}return!0}matchesAny(e){return e.matchesAny(this)}snapshot(){return{path:this.path.map(e=>({...e})),siblingStacks:this.siblingStacks.map(e=>e&&{counts:new Map(e.counts),total:e.total}),keptAttrs:this._keptAttrs.map(e=>({...e}))}}restore(e){this._pathStringCache=null,this.path=e.path.map(e=>({...e})),this.siblingStacks=e.siblingStacks.map(e=>e&&{counts:new Map(e.counts),total:e.total}),this._keptAttrs=(e.keptAttrs||[]).map(e=>({...e}))}readOnly(){return this._view}};const Ft=[{id:`html-script-open`,description:`<script opening tag`,pattern:/<script[\s>/]/i},{id:`html-script-close`,description:`<\/script closing tag`,pattern:/<\/script[\s>]/i},{id:`html-javascript-protocol`,description:`javascript: URI scheme (with optional whitespace/encoding)`,pattern:/j[\t\n\r ]*a[\t\n\r ]*v[\t\n\r ]*a[\t\n\r ]*s[\t\n\r ]*c[\t\n\r ]*r[\t\n\r ]*i[\t\n\r ]*p[\t\n\r ]*t[\t\n\r ]*:/i},{id:`html-vbscript-protocol`,description:`vbscript: URI scheme`,pattern:/vbscript[\t\n\r ]*:/i},{id:`html-data-html`,description:`data:text/html URI — can execute scripts in browsers`,pattern:/data[\t\n\r ]*:[\t\n\r ]*text\/html/i},{id:`html-data-xhtml`,description:`data:application/xhtml+xml URI`,pattern:/data[\t\n\r ]*:[\t\n\r ]*application\/xhtml/i},{id:`html-data-svg`,description:`data:image/svg+xml URI — can execute scripts`,pattern:/data[\t\n\r ]*:[\t\n\r ]*image\/svg\+xml/i},{id:`html-inline-event-handler`,description:`Inline event handler attributes: onclick=, onerror=, onload=, etc.`,pattern:/\bon\w{1,30}\s*=/i},{id:`html-entity-obfuscated-script`,description:`HTML-entity-encoded <script (e.g. &#x3C;script or &lt;script)`,pattern:/(?:&#x0*3[Cc];?|&#0*60;?|&lt;)\s*script/i},{id:`html-entity-obfuscated-javascript`,description:`HTML-entity-encoded javascript: (partial — catches common &#106; or &#x6a; for "j")`,pattern:/(?:&#x0*6[Aa];?|&#0*106;?)\s*(?:&#x0*61;?|a)[\s\S]{0,80}script\s*:/i},{id:`html-style-expression`,description:`CSS expression() — IE-era code execution in style attributes`,pattern:/style[\s\S]{0,20}expression\s*\(/i},{id:`html-object-embed`,description:`<object or <embed tags that can load active content`,pattern:/<(?:object|embed)[\s>/]/i},{id:`html-base-tag`,description:`<base href= — can hijack all relative URLs on a page`,pattern:/<base[\s>]/i},{id:`html-meta-refresh`,description:`<meta http-equiv="refresh" — can redirect users`,pattern:/<meta[\s\S]{0,40}http-equiv[\s\S]{0,20}refresh/i},{id:`html-srcdoc`,description:`srcdoc= attribute on iframes — embeds HTML that can run scripts`,pattern:/srcdoc\s*=/i},{id:`html-iframe`,description:`<iframe tag`,pattern:/<iframe[\s>/]/i},{id:`html-form`,description:`<form tag — can be used for phishing / credential harvesting injection`,pattern:/<form[\s>/]/i}],It=[{id:`xml-cdata-injection`,description:`CDATA section injection: <![CDATA[ breaks out of text node context`,pattern:/<!\[CDATA\[/i},{id:`xml-cdata-close`,description:`CDATA close sequence: ]]> can terminate an enclosing CDATA section`,pattern:/\]\]>/},{id:`xml-processing-instruction`,description:`XML processing instruction: <?xml-stylesheet or <?php etc.`,pattern:/<\?(?:xml[\- ]|php|asp)/i},{id:`xml-doctype-injection`,description:`DOCTYPE declaration embedded in content — can define entities`,pattern:/<!DOCTYPE(?:[\s[]|$)/i},{id:`xml-entity-system`,description:`SYSTEM keyword — used in external entity declarations (XXE)`,pattern:/\bSYSTEM\s+["']/i},{id:`xml-entity-public`,description:`PUBLIC keyword — used in external entity declarations (XXE)`,pattern:/\bPUBLIC\s+["']/i},{id:`xml-entity-declaration`,description:`<!ENTITY declaration — defines entities, potential XXE or entity expansion`,pattern:/<!ENTITY[\s%]/i},{id:`xml-billion-laughs`,description:`Entity reference chaining / billion laughs: repeated &eX; style references`,pattern:/(?:&\w{1,20};){3,}/},{id:`xml-namespace-confusion`,description:`xmlns: attribute injection — can redefine namespaces to confuse parsers`,pattern:/\bxmlns(?::\w{1,40})?\s*=/i},{id:`xml-comment-injection`,description:`<!-- comment injection — can hide content from some parsers`,pattern:/<!--/},{id:`xml-comment-close`,description:`--> closes an enclosing XML comment`,pattern:/-->/},{id:`xml-pi-close`,description:`?> closes an enclosing processing instruction`,pattern:/\?>/}],Lt=[{id:`svg-script-element`,description:`<script element inside SVG executes JavaScript`,pattern:/<script[\s>/]/i},{id:`svg-xlink-href-javascript`,description:`xlink:href with javascript: — classic SVG XSS via <a> or <use>`,pattern:/xlink\s*:\s*href\s*=\s*["']?\s*javascript\s*:/i},{id:`svg-href-javascript`,description:`href= with javascript: in SVG context (<a>, <animate>, etc.)`,pattern:/href\s*=\s*["']?\s*javascript\s*:/i},{id:`svg-foreignobject`,description:`<foreignObject embeds HTML inside SVG — can execute scripts`,pattern:/<foreignObject[\s>/]/i},{id:`svg-use-external`,description:`<use xlink:href or href pointing to external resource (non-fragment URL)`,pattern:/<use[\s\S]{0,60}(?:xlink\s*:\s*)?href\s*=\s*(?:["'][^#]|[^"'#\s>])/i},{id:`svg-animate-href`,description:`<animate attributeName="href" — can dynamically change href to javascript:`,pattern:/<animate[\s\S]{0,80}attributeName\s*=\s*["'][\s]*href["']/i},{id:`svg-animate-xlinkhref`,description:`<animate attributeName="xlink:href"`,pattern:/<animate[\s\S]{0,80}attributeName\s*=\s*["'][\s]*xlink\s*:\s*href["']/i},{id:`svg-set-javascript`,description:`<set to="javascript:..." — sets an attribute to a javascript: URI`,pattern:/<set[\s\S]{0,80}to\s*=\s*["']?\s*javascript\s*:/i},{id:`svg-event-handler`,description:`SVG-specific event handler attributes: onload=, onerror=, onactivate=, etc.`,pattern:/\bon(?:load|error|activate|begin|end|repeat|focus|blur|click|mouse\w{1,20}|key\w{1,20})\s*=/i},{id:`svg-handler-generic`,description:`Generic on* handler catch-all for SVG attributes`,pattern:/\bon\w{1,30}\s*=/i},{id:`svg-filter-feimage`,description:`<feImage href= — filter primitive that can load external resources`,pattern:/<feImage[\s\S]{0,80}(?:xlink\s*:\s*)?href\s*=/i},{id:`svg-image-external`,description:`<image xlink:href with http/https or javascript protocol`,pattern:/<image[\s\S]{0,80}(?:xlink\s*:\s*)?href\s*=\s*["']?\s*(?:https?|javascript)\s*:/i},{id:`svg-style-javascript`,description:`style= attribute containing javascript: (e.g. background:url(javascript:...))`,pattern:/style\s*=[\s\S]{0,60}javascript\s*:/i}],Rt=[{id:`sql-block-comment-open`,description:`SQL block comment open: /* ... */ — unusual in legitimate user text`,pattern:/\/\*/},{id:`sql-union-select`,description:`UNION SELECT — most common SQL injection aggregation attack`,pattern:/\bUNION\s{1,20}(?:ALL\s{1,20})?SELECT\b/i},{id:`sql-drop-table`,description:`DROP TABLE — destructive DDL injection`,pattern:/\bDROP\s{1,20}TABLE\b/i},{id:`sql-drop-database`,description:`DROP DATABASE — destructive DDL injection`,pattern:/\bDROP\s{1,20}DATABASE\b/i},{id:`sql-insert-into`,description:`INSERT INTO — data injection`,pattern:/\bINSERT\s{1,20}INTO\b/i},{id:`sql-delete-from`,description:`DELETE FROM — data deletion injection`,pattern:/\bDELETE\s{1,20}FROM\b/i},{id:`sql-update-set`,description:`UPDATE ... SET — data modification injection`,pattern:/\bUPDATE\b[\s\S]{1,60}\bSET\b/i},{id:`sql-exec-xp`,description:`EXEC xp_ — MSSQL extended stored procedure execution`,pattern:/\bEXEC(?:UTE)?\s{1,20}xp_/i},{id:`sql-tautology-string`,description:`Classic string tautology: ' OR '1'='1 or " OR "1"="1"`,pattern:/'\s{0,10}OR\s{0,10}'[^']{0,20}'\s*=\s*'[^']{0,20}/i},{id:`sql-tautology-numeric`,description:`Numeric tautology: OR 1=1`,pattern:/\bOR\s{1,10}1\s*=\s*1\b/i},{id:`sql-always-true-zero`,description:`Numeric tautology: OR 0=0`,pattern:/\bOR\s{1,10}0\s*=\s*0\b/i},{id:`sql-sleep-benchmark`,description:`Time-based blind injection: SLEEP() or BENCHMARK()`,pattern:/\b(?:SLEEP|BENCHMARK)\s*\(/i},{id:`sql-waitfor-delay`,description:`MSSQL time-based blind injection: WAITFOR DELAY`,pattern:/\bWAITFOR\s{1,20}DELAY\b/i},{id:`sql-char-function`,description:`CHAR() function — used to obfuscate injected strings`,pattern:/\bCHAR\s*\(\s*\d{1,3}/i},{id:`sql-information-schema`,description:`INFORMATION_SCHEMA — reconnaissance query for table/column enumeration`,pattern:/\bINFORMATION_SCHEMA\b/i}],zt=[{id:`shell-path-traversal-unix`,description:`Unix path traversal: ../  — climbing the directory tree`,pattern:/\.\.\//},{id:`shell-path-traversal-windows`,description:`Windows path traversal: ..\\ — climbing the directory tree`,pattern:/\.\.\\/},{id:`shell-path-traversal-encoded`,description:`URL-encoded path traversal: %2e%2e or %2f variants`,pattern:/%2e%2e|%2f\.\.|\.\.%2f/i},{id:`shell-null-byte`,description:`Null byte injection: \\x00 or %00 — truncates strings in C-backed functions`,pattern:/\x00|%00/},{id:`shell-semicolon`,description:`Semicolon command separator: cmd1; cmd2`,pattern:/;/},{id:`shell-pipe`,description:`Pipe operator: cmd1 | cmd2`,pattern:/\|/},{id:`shell-and-operator`,description:`AND operator: cmd1 && cmd2`,pattern:/&&/},{id:`shell-or-operator`,description:`OR operator: cmd1 || cmd2`,pattern:/\|\|/},{id:`shell-backtick`,description:"Backtick command substitution: `cmd`",pattern:/`/},{id:`shell-dollar-paren`,description:`Dollar-paren command substitution: $(cmd)`,pattern:/\$\(/},{id:`shell-dollar-brace`,description:"Dollar-brace variable expansion: ${var} — can be abused for injection",pattern:/\$\{/},{id:`shell-redirect-out`,description:`Output redirection: cmd > file or cmd >> file`,pattern:/>{1,2}/},{id:`shell-redirect-in`,description:`Input redirection: cmd < file`,pattern:/</},{id:`shell-newline-injection`,description:`Newline injection: \\n or \\r — can inject new shell commands`,pattern:/[\n\r]/},{id:`shell-glob-star`,description:`Glob expansion: * or ? — can expand to unintended files`,pattern:/[/\\][*?]/},{id:`shell-absolute-root`,description:`Absolute root path injection: string starting with / or \\ (Windows UNC)`,pattern:/^(?:\/|\\\\)/},{id:`shell-windows-drive`,description:`Windows drive letter path injection: C:\\ or D:/`,pattern:/^[a-zA-Z]:[/\\]/},{id:`shell-curl-wget`,description:`curl/wget with URL or flags — can exfiltrate data or download payloads`,pattern:/\b(?:curl|wget)\s+(?:https?:\/\/|ftp:\/\/|-)/i}],Bt=[{id:`redos-nested-quantifier-plus`,description:`Nested + quantifier inside a group with outer quantifier: (a+)+, (.+b)*, etc.`,pattern:/\([^)]*\+[^)]*\)[+*]/},{id:`redos-nested-quantifier-star`,description:`Nested * quantifier: (a*)* or (a*)+ — catastrophic backtracking`,pattern:/\([^)]*\*[^)]*\)[*+]/},{id:`redos-nested-groups`,description:`Doubly nested quantified groups: ((a+)+) — guaranteed catastrophic`,pattern:/\(\([^)]{0,40}\)[+*]\)[+*]/},{id:`redos-alternation-overlap`,description:`Overlapping alternation under quantifier: (a|a)+ — ambiguous NFA paths`,pattern:/\(([^|()]{1,20})\|(?:\1)(?:\|[^|()]{1,20}){0,5}\)[+*?]{1,2}/},{id:`redos-star-plus-concat`,description:`(x*x)+ pattern — triggers super-linear backtracking`,pattern:/\([^)]{0,10}\*[^)]{0,10}\)[+*]/},{id:`redos-dot-star-greedy`,description:`(.*){n,} or (.+){n,} — repeated greedy dot quantifiers`,pattern:/\(\.[*+]\)\{?\d/},{id:`redos-large-repetition`,description:`Very large fixed or range repetition count {1000,} or {1000,n} — denial of service via backtracking`,pattern:/\{\d{4,}(?:,\d*)?\}/},{id:`redos-catastrophic-alternation`,description:`Long alternation with many similar branches — polynomial backtracking risk`,pattern:/\([^)]{0,200}(?:\|[^|)]{0,50}){9,}\)/}],Vt=`["'\\s]*:`,Ht=[{id:`nosql-where-operator`,description:`$where — executes arbitrary JavaScript server-side in MongoDB`,pattern:RegExp(`\\$where${Vt}`,`i`)},{id:`nosql-ne-operator`,description:`$ne — "not equal" operator used to bypass equality checks`,pattern:RegExp(`\\$ne${Vt}`,`i`)},{id:`nosql-gt-operator`,description:`$gt — "greater than" used to bypass password/value checks`,pattern:RegExp(`\\$gte?${Vt}`,`i`)},{id:`nosql-lt-operator`,description:`$lt / $lte — "less than" bypass variants`,pattern:RegExp(`\\$lte?${Vt}`,`i`)},{id:`nosql-regex-operator`,description:`$regex — can be used to extract data character by character (blind injection)`,pattern:RegExp(`\\$regex${Vt}`,`i`)},{id:`nosql-or-operator`,description:`$or — logical OR; used to create always-true conditions`,pattern:RegExp(`\\$or${Vt}\\s*\\[`,`i`)},{id:`nosql-and-operator`,description:`$and — logical AND operator injection`,pattern:RegExp(`\\$and${Vt}\\s*\\[`,`i`)},{id:`nosql-nor-operator`,description:`$nor — logical NOR operator injection`,pattern:RegExp(`\\$nor${Vt}\\s*\\[`,`i`)},{id:`nosql-exists-operator`,description:`$exists — can enumerate fields to determine schema`,pattern:RegExp(`\\$exists${Vt}`,`i`)},{id:`nosql-in-operator`,description:`$in — matches any value in a list; can enumerate values`,pattern:RegExp(`\\$in${Vt}\\s*\\[`,`i`)},{id:`nosql-expr-operator`,description:`$expr — allows aggregation expressions in queries (MongoDB 3.6+)`,pattern:RegExp(`\\$expr${Vt}`,`i`)},{id:`nosql-function-operator`,description:`$function — executes arbitrary JavaScript in MongoDB 4.4+`,pattern:RegExp(`\\$function${Vt}`,`i`)},{id:`nosql-accumulator-operator`,description:`$accumulator — custom aggregation with arbitrary JS execution`,pattern:RegExp(`\\$accumulator${Vt}`,`i`)},{id:`nosql-proto-pollution`,description:`__proto__ — prototype pollution via object key injection`,pattern:/__proto__/},{id:`nosql-constructor-prototype`,description:`constructor.prototype — alternative prototype pollution vector (dot notation or JSON key)`,pattern:/constructor[\s"':.,{\[]*prototype/i},{id:`nosql-proto-bracket`,description:`["__proto__"] — bracket-notation prototype pollution`,pattern:/\[["']__proto__["']\]/}],Ut=[{id:`log-crlf-injection`,description:`CRLF injection: literal \\r or \\n embeds fake log lines`,pattern:/[\r\n]/},{id:`log-url-encoded-crlf`,description:`URL-encoded CRLF: %0d, %0a, %0D, %0A — decoded by some log parsers`,pattern:/%0[dDaA]/},{id:`log-unicode-newline`,description:`Unicode newline variants: U+2028 (line separator), U+2029 (paragraph separator)`,pattern:/[\u2028\u2029]/},{id:`log-log4shell-jndi`,description:"Log4Shell: ${jndi:...} triggers remote code execution in Apache Log4j",pattern:/\$\{jndi\s*:/i},{id:`log-log4shell-obfuscated`,description:"Obfuscated Log4Shell: ${::-j}... lookup-bypass prefix used to evade WAF detection",pattern:/\$\{::-/},{id:`log-log4j-lookup`,description:"Log4j lookup syntax: ${env:...}, ${sys:...}, ${ctx:...} — data exfiltration",pattern:/\$\{(?:env|sys|ctx|main|map|sd|web|docker|k8s|spring)\s*:/i},{id:`log-ssti-double-brace`,description:`SSTI double-brace: {{expression}} — Jinja2, Twig, Handlebars, etc.`,pattern:/\{\{[\s\S]{0,80}\}\}/},{id:`log-ssti-hash-brace`,description:`SSTI hash-brace: #{expression} — Thymeleaf, Velocity, Ruby ERB`,pattern:/#\{[\s\S]{0,80}\}/},{id:`log-ssti-dollar-brace`,description:"SSTI/EL injection: ${expression with operators or method calls} — JSP EL, Freemarker, SpEL",pattern:/\$\{[^}]*(?:\.|\(|\*|\+|\bclass\b|\bruntime\b|\bprocess\b|\bexec\b)[^}]{0,80}\}/i},{id:`log-ssti-percent-tag`,description:`SSTI ERB/ASP tag: <%= expression %> — Ruby ERB, ASP`,pattern:/<%=[\s\S]{0,80}%>/},{id:`log-null-byte`,description:`Null byte: \\x00 or %00 — can truncate log entries in C-backed loggers`,pattern:/\x00|%00/},{id:`log-ansi-escape`,description:`ANSI escape sequence: ESC[ — can manipulate terminal output when logs are tailed`,pattern:/\x1b\[/}],Wt=[{id:`sql-line-comment`,description:`SQL line comment: -- followed by whitespace or end of string`,pattern:/--(?:\s|$)/},{id:`sql-stacked-query`,description:`Stacked queries: semicolon immediately followed by a SQL keyword`,pattern:/;\s{0,10}(?:SELECT|INSERT|UPDATE|DELETE|DROP|CREATE|ALTER|EXEC)\b/i},{id:`sql-hex-encoding`,description:`Hex-encoded string injection: 0x41414141 style (MySQL)`,pattern:/\b0x[0-9a-f]{4,}/i}],Gt=[...Rt,...Wt],Kt=Object.freeze({colon:`:`,Tab:`	`,NewLine:`
+`}),qt=/&(?:#[xX]0*([0-9a-fA-F]{1,6});?|#0*([0-9]{1,7});?|([a-zA-Z][a-zA-Z0-9]{1,15});)/g;function Jt(e){return e.indexOf(`&`)===-1?e:e.replace(qt,(e,t,n,r)=>{if(r!==void 0)return Object.prototype.hasOwnProperty.call(Kt,r)?Kt[r]:e;let i=t===void 0?parseInt(n,10):parseInt(t,16);return!Number.isFinite(i)||i>1114111?e:String.fromCodePoint(i)})}Ft.label=`HTML`,It.label=`XML`,Lt.label=`SVG`,Ft.decodeEntities=!0,It.decodeEntities=!0,Lt.decodeEntities=!0,Rt.label=`SQL`,Gt.label=`SQL-STRICT`,zt.label=`SHELL`,Bt.label=`REDOS`,Ht.label=`NOSQL`,Ut.label=`LOG`,Object.freeze({HTML:Ft,XML:It,SVG:Lt,SQL:Rt,"SQL-STRICT":Gt,SHELL:zt,REDOS:Bt,NOSQL:Ht,LOG:Ut});function Yt(e){if(typeof e!=`string`)throw TypeError(`is-unsafe: first argument must be a string, got ${typeof e}`)}function Xt(e){if(!(e instanceof RegExp)){if(Array.isArray(e)){if(e.length===0)throw TypeError(`is-unsafe: context must not be an empty array`);if(Array.isArray(e[0])){for(let t of e)if(!Array.isArray(t)||t.length===0)throw TypeError(`is-unsafe: each context in the array must be a non-empty pattern array (PatternList)`)}}else throw TypeError(`is-unsafe: second argument must be a PatternList (e.g. HTML), an array of PatternLists (e.g. [HTML, XML]), or a RegExp. Got: ${typeof e}`)}}function Zt(e){return e instanceof RegExp?{lists:null,regex:e}:Array.isArray(e[0])?{lists:e,regex:null}:{lists:[e],regex:null}}function Qt(e,t){if(!t.decodeEntities)return null;let n=Jt(e);return n===e?null:n}function $t(e,t){let n=t.label??`CUSTOM`,r=Qt(e,t);for(let i of t)if(i.pattern.test(e)||r!==null&&i.pattern.test(r))return{context:n,id:i.id,description:i.description,pattern:i.pattern};return null}function en(e,t){Yt(e),Xt(t);let{lists:n,regex:r}=Zt(t);if(r)return r.test(e);for(let t of n)if($t(e,t)!==null)return!0;return!1}function tn(e,t){if(!e)return{};let n=t.attributesGroupName?e[t.attributesGroupName]:e;if(!n)return{};let r={};for(let e in n)if(e.startsWith(t.attributeNamePrefix)){let i=e.substring(t.attributeNamePrefix.length);r[i]=n[e]}else r[e]=n[e];return r}function nn(e){if(!e||typeof e!=`string`)return;let t=e.indexOf(`:`);if(t!==-1&&t>0){let n=e.substring(0,t);if(n!==`xmlns`)return n}}var rn=class{constructor(e,t){this.options=e,this.currentNode=null,this.tagsNodeStack=[],this.parseXml=ln,this.parseTextData=an,this.resolveNameSpace=on,this.buildAttributesMap=cn,this.isItStopNode=pn,this.replaceEntitiesValue=dn,this.readStopNodeData=vn,this.saveTextToParentTag=fn,this.addChild=un,this.ignoreAttributesFn=At(this.options.ignoreAttributes),this.entityExpansionCount=0,this.currentExpandedLength=0,this.doctypefound=!1;let n={...Le};this.options.entityDecoder?this.entityDecoder=this.options.entityDecoder:(typeof this.options.htmlEntities==`object`?n=this.options.htmlEntities:this.options.htmlEntities===!0&&(n={...Re,...Ie}),this.entityDecoder=new Ye({namedEntities:{...n,...t},numericAllowed:this.options.htmlEntities,limit:{maxTotalExpansions:this.options.processEntities.maxTotalExpansions,maxExpandedLength:this.options.processEntities.maxExpandedLength,applyLimitsTo:this.options.processEntities.appliesTo},onInputEntity:(e,t)=>en(t,[Ft,It])?ze.BLOCK:ze.ALLOW})),this.matcher=new Pt,this.readonlyMatcher=this.matcher.readOnly(),this.isCurrentNodeStopNode=!1,this.stopNodeExpressionsSet=new Mt;let r=this.options.stopNodes;if(r&&r.length>0){for(let e=0;e<r.length;e++){let t=r[e];typeof t==`string`?this.stopNodeExpressionsSet.add(new jt(t)):t instanceof jt&&this.stopNodeExpressionsSet.add(t)}this.stopNodeExpressionsSet.seal()}}};function an(e,t,n,r,i,a,o){let s=this.options;if(e!==void 0&&(s.trimValues&&!r&&(e=e.trim()),e.length>0)){o||(e=this.replaceEntitiesValue(e,t,n));let r=s.jPath?n.toString():n,c=s.tagValueProcessor(t,e,r,i,a);return c==null?e:typeof c!=typeof e||c!==e?c:s.trimValues||e.trim()===e?yn(e,s.parseTagValue,s.numberParseOptions):e}}function on(e){if(this.options.removeNSPrefix){let t=e.split(`:`),n=e.charAt(0)===`/`?`/`:``;if(t[0]===`xmlns`)return``;t.length===2&&(e=n+t[1])}return e}const sn=/* @__PURE__ */ RegExp(`([^\\s=]+)\\s*(=\\s*(['"])([\\s\\S]*?)\\3)?`,`gm`);function cn(e,t,n,r=!1){let i=this.options;if(r===!0||i.ignoreAttributes!==!0&&typeof e==`string`){let r=Se(e,sn),a=r.length,o={},s=Array(a),c=!1,l={};for(let e=0;e<a;e++){let t=this.resolveNameSpace(r[e][1]),a=r[e][4];if(t.length&&a!==void 0){let r=a;i.trimValues&&(r=r.trim()),r=this.replaceEntitiesValue(r,n,this.readonlyMatcher),s[e]=r,l[t]=r,c=!0}}c&&typeof t==`object`&&t.updateCurrent&&t.updateCurrent(l);let u=i.jPath?t.toString():this.readonlyMatcher,d=!1;for(let e=0;e<a;e++){let t=this.resolveNameSpace(r[e][1]);if(this.ignoreAttributesFn(t,u))continue;let n=i.attributeNamePrefix+t;if(t.length){if(i.transformAttributeName&&(n=i.transformAttributeName(n)),n=xn(n,i),r[e][4]!==void 0){let r=s[e],a=i.attributeValueProcessor(t,r,u);a==null?o[n]=r:typeof a!=typeof r||a!==r?o[n]=a:o[n]=yn(r,i.parseAttributeValue,i.numberParseOptions),d=!0}else i.allowBooleanAttributes&&(o[n]=!0,d=!0)}}if(!d)return;if(i.attributesGroupName&&!i.preserveOrder){let e={};return e[i.attributesGroupName]=o,e}return o}}const ln=function(e){e=e.replace(/\r\n?/g,`
+`);let t=new nt(`!xml`),n=t,r=``;this.matcher.reset(),this.entityDecoder.reset(),this.entityExpansionCount=0,this.currentExpandedLength=0,this.doctypefound=!1;let i=this.options,a=new lt(i.processEntities),o=e.length;for(let s=0;s<o;s++)if(e[s]===`<`){let c=e.charCodeAt(s+1);if(c===47){let a=hn(e,`>`,s,`Closing Tag is not closed.`),o=e.substring(s+2,a).trim();if(i.removeNSPrefix){let e=o.indexOf(`:`);e!==-1&&(o=o.substr(e+1))}o=bn(i.transformTagName,o,``,i).tagName,n&&(r=this.saveTextToParentTag(r,n,this.readonlyMatcher));let c=this.matcher.getCurrentTag();if(o&&i.unpairedTagsSet.has(o))throw Error(`Unpaired tag can not be used as closing tag: </${o}>`);c&&i.unpairedTagsSet.has(c)&&(this.matcher.pop(),this.tagsNodeStack.pop()),this.matcher.pop(),this.isCurrentNodeStopNode=!1,n=this.tagsNodeStack.pop()||t,i.captureMetaData&&n&&n.addEndIndex(a+1),r=``,s=a}else if(c===63){let t=_n(e,s,!1,`?>`);if(!t)throw Error(`Pi Tag is not closed.`);r=this.saveTextToParentTag(r,n,this.readonlyMatcher);let o=this.buildAttributesMap(t.tagExp,this.matcher,t.tagName,!0);if(o){let e=o[this.options.attributeNamePrefix+`version`];this.entityDecoder.setXmlVersion(Number(e)||1),a.setXmlVersion(Number(e)||1)}if(!(i.ignoreDeclaration&&t.tagName===`?xml`||i.ignorePiTags)){let e=new nt(t.tagName);e.add(i.textNodeName,``),t.tagName!==t.tagExp&&t.attrExpPresent&&i.ignoreAttributes!==!0&&(e[`:@`]=o),this.addChild(n,e,this.readonlyMatcher,s),i.captureMetaData&&n.addEndIndex(t.closeIndex+2)}s=t.closeIndex+1}else if(c===33&&e.charCodeAt(s+2)===45&&e.charCodeAt(s+3)===45){let t=hn(e,`-->`,s+4,`Comment is not closed.`);if(i.commentPropName){let a=e.substring(s+4,t-2);r=this.saveTextToParentTag(r,n,this.readonlyMatcher),n.add(i.commentPropName,[{[i.textNodeName]:a}])}s=t}else if(c===33&&e.charCodeAt(s+2)===68){if(this.doctypefound)throw Error(`Multiple DOCTYPE declarations found.`);this.doctypefound=!0;let t=a.readDocType(e,s);this.entityDecoder.addInputEntities(t.entities),s=t.i}else if(c===33&&e.charCodeAt(s+2)===91){let t=hn(e,`]]>`,s,`CDATA is not closed.`)-2,a=e.substring(s+9,t);r=this.saveTextToParentTag(r,n,this.readonlyMatcher);let o=this.parseTextData(a,n.tagname,this.readonlyMatcher,!0,!1,!0,!0);o??=``,i.cdataPropName?n.add(i.cdataPropName,[{[i.textNodeName]:a}]):n.add(i.textNodeName,o),s=t+2}else{let a=_n(e,s,i.removeNSPrefix);if(!a){let t=e.substring(Math.max(0,s-50),Math.min(o,s+50));throw Error(`readTagExp returned undefined at position ${s}. Context: "${t}"`)}let c=a.tagName,l=a.rawTagName,u=a.tagExp,d=a.attrExpPresent,f=a.closeIndex;if({tagName:c,tagExp:u}=bn(i.transformTagName,c,u,i),i.strictReservedNames&&(c===i.commentPropName||c===i.cdataPropName||c===i.textNodeName||c===i.attributesGroupName))throw Error(`Invalid tag name: ${c}`);n&&r&&n.tagname!==`!xml`&&(r=this.saveTextToParentTag(r,n,this.readonlyMatcher,!1));let p=n;p&&i.unpairedTagsSet.has(p.tagname)&&(n=this.tagsNodeStack.pop(),this.matcher.pop());let m=!1;u.length>0&&u.lastIndexOf(`/`)===u.length-1&&(m=!0,c[c.length-1]===`/`?(c=c.substr(0,c.length-1),u=c):u=u.substr(0,u.length-1),d=c!==u);let h=null,g;g=nn(l),c!==t.tagname&&this.matcher.push(c,{},g),c!==u&&d&&(h=this.buildAttributesMap(u,this.matcher,c),h&&tn(h,i)),c!==t.tagname&&(this.isCurrentNodeStopNode=this.isItStopNode());let _=s;if(this.isCurrentNodeStopNode){let t=``;if(m)s=a.closeIndex;else if(i.unpairedTagsSet.has(c))s=a.closeIndex;else{let n=this.readStopNodeData(e,l,f+1);if(!n)throw Error(`Unexpected end of ${l}`);s=n.i,t=n.tagContent}let r=new nt(c);h&&(r[`:@`]=h),r.add(i.textNodeName,t),this.matcher.pop(),this.isCurrentNodeStopNode=!1,this.addChild(n,r,this.readonlyMatcher,_),i.captureMetaData&&n.addEndIndex(s+1)}else{if(m){({tagName:c,tagExp:u}=bn(i.transformTagName,c,u,i));let e=new nt(c);h&&(e[`:@`]=h),this.addChild(n,e,this.readonlyMatcher,_),i.captureMetaData&&n.addEndIndex(f+1),this.matcher.pop(),this.isCurrentNodeStopNode=!1}else if(i.unpairedTagsSet.has(c)){let e=new nt(c);h&&(e[`:@`]=h),this.addChild(n,e,this.readonlyMatcher,_),i.captureMetaData&&n.addEndIndex(a.closeIndex+1),this.matcher.pop(),this.isCurrentNodeStopNode=!1,s=a.closeIndex;continue}else{let e=new nt(c);if(this.tagsNodeStack.length>i.maxNestedTags)throw Error(`Maximum nested tags exceeded`);this.tagsNodeStack.push(n),h&&(e[`:@`]=h),this.addChild(n,e,this.readonlyMatcher,_),n=e}r=``,s=f}}}else r+=e[s];return t.child};function un(e,t,n,r){this.options.captureMetaData||(r=void 0);let i=this.options.jPath?n.toString():n,a=this.options.updateTag(t.tagname,i,t[`:@`]);a===!1||(typeof a==`string`&&(t.tagname=a),e.addChild(t,r))}function dn(e,t,n){let r=this.options.processEntities;if(!r||!r.enabled)return e;if(r.allowedTags){let i=this.options.jPath?n.toString():n;if(!(Array.isArray(r.allowedTags)?r.allowedTags.includes(t):r.allowedTags(t,i)))return e}if(r.tagFilter){let i=this.options.jPath?n.toString():n;if(!r.tagFilter(t,i))return e}return this.entityDecoder.decode(e)}function fn(e,t,n,r){return e&&=(r===void 0&&(r=t.child.length===0),e=this.parseTextData(e,t.tagname,n,!1,t[`:@`]?Object.keys(t[`:@`]).length!==0:!1,r),e!==void 0&&e!==``&&t.add(this.options.textNodeName,e),``),e}function pn(){return this.stopNodeExpressionsSet.size!==0&&this.matcher.matchesAny(this.stopNodeExpressionsSet)}function mn(e,t,n=`>`){let r=0,i=e.length,a=n.charCodeAt(0),o=n.length>1?n.charCodeAt(1):-1,s=``,c=t;for(let n=t;n<i;n++){let t=e.charCodeAt(n);if(r)t===r&&(r=0);else if(t===34||t===39)r=t;else if(t===a){if(o!==-1){if(e.charCodeAt(n+1)===o)return s+=e.substring(c,n),{data:s,index:n}}else return s+=e.substring(c,n),{data:s,index:n}}else t===9&&!r&&(s+=e.substring(c,n)+` `,c=n+1)}}function hn(e,t,n,r){let i=e.indexOf(t,n);if(i===-1)throw Error(r);return i+t.length-1}function gn(e,t,n,r){let i=e.indexOf(t,n);if(i===-1)throw Error(r);return i}function _n(e,t,n,r=`>`){let i=mn(e,t+1,r);if(!i)return;let a=i.data,o=i.index,s=a.search(/\s/),c=a,l=!0;s!==-1&&(c=a.substring(0,s),a=a.substring(s+1).trimStart());let u=c;if(n){let e=c.indexOf(`:`);e!==-1&&(c=c.substr(e+1),l=c!==i.data.substr(e+1))}return{tagName:c,tagExp:a,closeIndex:o,attrExpPresent:l,rawTagName:u}}function vn(e,t,n){let r=n,i=1,a=e.length;for(;n<a;n++)if(e[n]===`<`){let a=e.charCodeAt(n+1);if(a===47){let a=gn(e,`>`,n,`${t} is not closed`);if(e.substring(n+2,a).trim()===t&&(i--,i===0))return{tagContent:e.substring(r,n),i:a};n=a}else if(a===63)n=hn(e,`?>`,n+1,`StopNode is not closed.`);else if(a===33&&e.charCodeAt(n+2)===45&&e.charCodeAt(n+3)===45)n=hn(e,`-->`,n+3,`StopNode is not closed.`);else if(a===33&&e.charCodeAt(n+2)===91)n=hn(e,`]]>`,n,`StopNode is not closed.`)-2;else{let r=_n(e,n,!1);r&&((r&&r.tagName)===t&&r.tagExp[r.tagExp.length-1]!==`/`&&i++,n=r.closeIndex)}}}function yn(e,t,n){if(t&&typeof e==`string`){let t=e.trim();return t===`true`||t!==`false`&&wt(e,n)}return W(e)?e:``}function bn(e,t,n,r){if(e){let r=e(t);n===t&&(n=r),t=r}return t=xn(t,r),{tagName:t,tagExp:n}}function xn(e,t){if(we.includes(e))throw Error(`[SECURITY] Invalid name: "${e}" is a reserved JavaScript keyword that could cause prototype pollution`);return G.includes(e)?t.onDangerousProperty(e):e}const Sn=nt.getMetaDataSymbol();function Cn(e,t){if(!e||typeof e!=`object`)return{};if(!t)return e;let n={};for(let r in e)if(r.startsWith(t)){let i=r.substring(t.length);n[i]=e[r]}else n[r]=e[r];return n}function wn(e,t,n,r){return Tn(e,t,n,r)}function Tn(e,t,n,r){let i,a={};for(let o=0;o<e.length;o++){let s=e[o],c=En(s);if(c!==void 0&&c!==t.textNodeName){let e=Cn(s[`:@`]||{},t.attributeNamePrefix);n.push(c,e)}if(c===t.textNodeName)i===void 0?i=s[c]:i+=``+s[c];else if(c===void 0)continue;else if(s[c]){let e=Tn(s[c],t,n,r),i=On(e,t);if(Object.keys(e).length===0&&t.alwaysCreateTextNode&&(e[t.textNodeName]=``),s[`:@`]?Dn(e,s[`:@`],r,t):Object.keys(e).length===1&&e[t.textNodeName]!==void 0&&!t.alwaysCreateTextNode?e=e[t.textNodeName]:Object.keys(e).length===0&&(t.alwaysCreateTextNode?e[t.textNodeName]=``:e=``),s[Sn]!==void 0&&typeof e==`object`&&e&&(e[Sn]=s[Sn]),a[c]!==void 0&&Object.prototype.hasOwnProperty.call(a,c))Array.isArray(a[c])||(a[c]=[a[c]]),a[c].push(e);else{let n=t.jPath?r.toString():r;a[c]=t.isArray(c,n,i)?[e]:e}c!==void 0&&c!==t.textNodeName&&n.pop()}}return typeof i==`string`?i.length>0&&(a[t.textNodeName]=i):i!==void 0&&(a[t.textNodeName]=i),a}function En(e){let t=Object.keys(e);for(let e=0;e<t.length;e++){let n=t[e];if(n!==`:@`)return n}}function Dn(e,t,n,r){if(t){let i=Object.keys(t),a=i.length;for(let o=0;o<a;o++){let a=i[o],s=a.startsWith(r.attributeNamePrefix)?a.substring(r.attributeNamePrefix.length):a,c=r.jPath?n.toString()+`.`+s:n;e[a]=r.isArray(a,c,!0,!0)?[t[a]]:t[a]}}}function On(e,t){let{textNodeName:n}=t,r=Object.keys(e).length;return!!(r===0||r===1&&(e[n]||typeof e[n]==`boolean`||e[n]===0))}var kn=class{constructor(e){this.externalEntities={},this.options=et(e)}parse(e,t){if(typeof e!=`string`&&e.toString)e=e instanceof Uint8Array&&!(typeof Buffer<`u`&&Buffer.isBuffer(e))?new TextDecoder(`utf-8`,{ignoreBOM:!0}).decode(e):e.toString();else if(typeof e!=`string`)throw Error(`XML data is accepted in String or Bytes[] form.`);if(t){t===!0&&(t={});let n=K(e,t);if(n!==!0)throw Error(`${n.err.msg}:${n.err.line}:${n.err.col}`)}let n=new rn(this.options,this.externalEntities),r=n.parseXml(e);return this.options.preserveOrder||r===void 0?r:wn(r,this.options,n.matcher,n.readonlyMatcher)}addEntity(e,t){if(t.indexOf(`&`)!==-1)throw Error(`Entity value can't have '&'`);if(e.indexOf(`&`)!==-1||e.indexOf(`;`)!==-1)throw Error(`An entity must be set without '&' and ';'. Eg. use '#xD' for '&#xD;'`);if(t===`&`)throw Error(`An entity with value '&' is not permitted`);this.externalEntities[e]=t}static getMetaDataSymbol(){return nt.getMetaDataSymbol()}};const An=e=>typeof e==`object`&&!!e&&!Array.isArray(e);function X(e,...t){let n=e;for(let e of t){if(Array.isArray(n)&&(n=n[0]),!An(n))return null;n=n[e]}return Array.isArray(n)&&(n=n[0]),An(n)?n:null}function Z(e,...t){let n=e;for(let e of t){if(Array.isArray(n)&&(n=n[0]),!An(n))return null;n=n[e]}return Array.isArray(n)&&(n=n[0]),typeof n==`string`&&n!==``?n:null}const jn=(e,t)=>An(e)&&typeof e[`@${t}`]==`string`?e[`@${t}`]:null;function Mn(e){return{doc:Z(e,`CNPJ`)??Z(e,`CPF`)??Z(e,`NIF`)??Z(e,`idEstrangeiro`),nome:Z(e,`xNome`)}}const Nn=e=>e&&/^\d{4}-\d{2}/.test(e)?e.slice(0,7):null;function Pn(){return{cst:null,cClassTrib:null,vBC:null,pIBSUF:null,pRedAliqUF:null,pAliqEfetUF:null,vIBSUF:null,pIBSMun:null,pRedAliqMun:null,pAliqEfetMun:null,vIBSMun:null,vIBS:null,pCBS:null,pRedAliqCBS:null,pAliqEfetCBS:null,vCBS:null}}function Fn(e){let t=X(e,`infNFSe`),n=X(t,`DPS`,`infDPS`),r=jn(t,`Id`)??``,i=/^NFS(\d{50})$/.exec(r)?.[1];if(!i)throw Error(`NFS-e sem chave de acesso de 50 dígitos (Id da infNFSe)`);let a=Z(n,`dhEmi`)??Z(t,`dhProc`);if(!a||!Nn(a))throw Error(`NFS-e sem data de emissão`);let o=Nn(Z(n,`dCompet`))??Nn(a),s=X(n,`IBSCBS`),c=X(t,`IBSCBS`),l=null;if(s||c){let e=X(s,`valores`,`trib`,`gIBSCBS`),t=X(c,`valores`),n=X(c,`totCIBS`);l={...Pn(),cst:Z(e,`CST`),cClassTrib:Z(e,`cClassTrib`),vBC:Z(t,`vBC`),pIBSUF:Z(t,`uf`,`pIBSUF`),pRedAliqUF:Z(t,`uf`,`pRedAliqUF`),pAliqEfetUF:Z(t,`uf`,`pAliqEfetUF`),vIBSUF:Z(n,`gIBS`,`gIBSUFTot`,`vIBSUF`),pIBSMun:Z(t,`mun`,`pIBSMun`),pRedAliqMun:Z(t,`mun`,`pRedAliqMun`),pAliqEfetMun:Z(t,`mun`,`pAliqEfetMun`),vIBSMun:Z(n,`gIBS`,`gIBSMunTot`,`vIBSMun`),vIBS:Z(n,`gIBS`,`vIBSTot`),pCBS:Z(t,`fed`,`pCBS`),pRedAliqCBS:Z(t,`fed`,`pRedAliqCBS`),pAliqEfetCBS:Z(t,`fed`,`pAliqEfetCBS`),vCBS:Z(n,`gCBS`,`vCBS`)}}let u=X(n,`serv`,`cServ`);return{tipo:`nfse`,chave:i,modelo:`NFS-e`,serie:Z(n,`serie`),numero:Z(t,`nNFSe`),dhEmi:a,competencia:o,dCompet:Z(n,`dCompet`),tpAmb:Z(n,`tpAmb`),cStat:Z(t,`cStat`),nProt:null,emitente:Mn(X(t,`emit`)??X(n,`prest`)),tomador:Mn(X(n,`toma`)),valorServico:Z(n,`valores`,`vServPrest`,`vServ`),ibscbs:l,detalhe:{nDFSe:Z(t,`nDFSe`),nDPS:Z(n,`nDPS`),ambGer:Z(t,`ambGer`),tpEmis:Z(t,`tpEmis`),procEmi:Z(t,`procEmi`),dhProc:Z(t,`dhProc`),cIndOp:Z(s,`cIndOp`),tpOper:Z(s,`tpOper`),finNFSe:Z(s,`finNFSe`),indDest:Z(s,`indDest`),indFinal:Z(s,`indFinal`),cTribNac:Z(u,`cTribNac`),xTribNac:Z(t,`xTribNac`),cNBS:Z(u,`cNBS`),xNBS:Z(t,`xNBS`),localidadeIncidencia:Z(c,`xLocalidadeIncid`),cLocalidadeIncid:Z(c,`cLocalidadeIncid`),localPrestacao:Z(t,`xLocPrestacao`),vCalcReeRepRes:Z(c,`valores`,`vCalcReeRepRes`),vTotNF:Z(c,`totCIBS`,`vTotNF`),vISSQN:Z(t,`valores`,`vISSQN`),vLiq:Z(t,`valores`,`vLiq`)}}}function In(e){let t=X(e,`ide`),n=X(t,`toma4`);if(n)return{tomador:Mn(n),origem:`outro (toma4)`};let r=Z(t,`toma3`,`toma`),i=r===null?void 0:{0:[`rem`,`remetente`],1:[`exped`,`expedidor`],2:[`receb`,`recebedor`],3:[`dest`,`destinatário`]}[r];return i?{tomador:Mn(X(e,i[0])),origem:i[1]}:{tomador:{doc:null,nome:null},origem:`não identificado`}}function Ln(e,t){let n=X(e,`infCte`),r=X(n,`ide`),i=X(t,`protCTe`,`infProt`),a=/^CTe(\d{44})$/.exec(jn(n,`Id`)??``)?.[1]??Z(i,`chCTe`);if(!a||!/^\d{44}$/.test(a))throw Error(`CT-e sem chave de acesso de 44 dígitos (Id da infCte)`);let o=Z(r,`dhEmi`),s=Nn(o);if(!o||!s)throw Error(`CT-e sem data de emissão`);let c=X(n,`imp`,`IBSCBS`),l=X(c,`gIBSCBS`),u=c?{...Pn(),cst:Z(c,`CST`),cClassTrib:Z(c,`cClassTrib`),vBC:Z(l,`vBC`),pIBSUF:Z(l,`gIBSUF`,`pIBSUF`),pRedAliqUF:Z(l,`gIBSUF`,`gRed`,`pRedAliq`),pAliqEfetUF:Z(l,`gIBSUF`,`gRed`,`pAliqEfet`),vIBSUF:Z(l,`gIBSUF`,`vIBSUF`),pIBSMun:Z(l,`gIBSMun`,`pIBSMun`),pRedAliqMun:Z(l,`gIBSMun`,`gRed`,`pRedAliq`),pAliqEfetMun:Z(l,`gIBSMun`,`gRed`,`pAliqEfet`),vIBSMun:Z(l,`gIBSMun`,`vIBSMun`),vIBS:Z(l,`vIBS`),pCBS:Z(l,`gCBS`,`pCBS`),pRedAliqCBS:Z(l,`gCBS`,`gRed`,`pRedAliq`),pAliqEfetCBS:Z(l,`gCBS`,`gRed`,`pAliqEfet`),vCBS:Z(l,`gCBS`,`vCBS`)}:null,{tomador:d,origem:f}=In(n);return{tipo:`cte`,chave:a,modelo:Z(r,`mod`)??`57`,serie:Z(r,`serie`),numero:Z(r,`nCT`),dhEmi:o,competencia:s,dCompet:null,tpAmb:Z(r,`tpAmb`),cStat:Z(i,`cStat`),nProt:Z(i,`nProt`),emitente:Mn(X(n,`emit`)),tomador:d,valorServico:Z(n,`vPrest`,`vTPrest`),ibscbs:u,detalhe:{tpCTe:Z(r,`tpCTe`),tpServ:Z(r,`tpServ`),modal:Z(r,`modal`),CFOP:Z(r,`CFOP`),UFIni:Z(r,`UFIni`),UFFim:Z(r,`UFFim`),cMunIni:Z(r,`cMunIni`),cMunFim:Z(r,`cMunFim`),tomadorEh:f,remetente:Mn(X(n,`rem`)).doc,destinatario:Mn(X(n,`dest`)).doc,chCTeComplementado:Z(n,`infCteComp`,`chCTe`),vRec:Z(n,`vPrest`,`vRec`),vBCICMS:Z(n,`imp`,`ICMS`,`ICMS00`,`vBC`)??Z(n,`imp`,`ICMS`,`ICMS90`,`vBC`)}}}const Rn=new kn({ignoreAttributes:!1,attributeNamePrefix:`@`,removeNSPrefix:!0,parseTagValue:!1,trimValues:!0,isArray:e=>[`det`,`refNFe`,`NFref`].includes(e)}),zn=e=>typeof e==`object`&&!!e&&!Array.isArray(e);function Q(e,...t){let n=e;for(let e of t){if(!zn(n))return null;n=n[e]}return zn(n)?n:null}function $(e,...t){let n=e;for(let e of t){if(!zn(n))return null;n=n[e]}return typeof n==`string`?n:null}const Bn=(e,...t)=>$(e,...t)??`0`;function Vn(e){return e?Object.values(e).find(zn)??null:null}function Hn(e,t){return{doc:$(e,`CNPJ`)??$(e,`CPF`)??$(e,`idEstrangeiro`),nome:$(e,`xNome`),uf:$(e,`UF`)??$(e,`enderEmit`,`UF`)??$(e,`enderDest`,`UF`),codMun:$(e,`enderEmit`,`cMun`)??$(e,`enderDest`,`cMun`),crt:t?$(e,`CRT`):null,...t?{ie:$(e,`IE`)}:{}}}function Un(e,t,n){if(!e)return null;let r=Q(e,`gRed`),i=Q(e,`gDif`);return{aliquota:$(e,t),reducao:r?{pRedAliq:$(r,`pRedAliq`),pAliqEfet:$(r,`pAliqEfet`)}:null,diferimento:i?{pDif:$(i,`pDif`),vDif:$(i,`vDif`)}:null,vDevTrib:$(e,`gDevTrib`,`vDevTrib`),valor:$(e,n)}}function Wn(e,t){return Array.isArray(e)?e.some(e=>Wn(e,t)):zn(e)?t in e||Object.values(e).some(e=>Wn(e,t)):!1}function Gn(e){if(!e)return null;let t=Q(e,`gIBSCBS`);return{cst:$(e,`CST`)??``,cClassTrib:$(e,`cClassTrib`)??``,grupos:Object.keys(e).filter(t=>zn(e[t])),gruposInternos:t?Object.keys(t).filter(e=>zn(t[e])):[],vBC:$(t,`vBC`),uf:Un(Q(t,`gIBSUF`),`pIBSUF`,`vIBSUF`),mun:Un(Q(t,`gIBSMun`),`pIBSMun`,`vIBSMun`),cbs:Un(Q(t,`gCBS`),`pCBS`,`vCBS`),vIBS:$(t,`vIBS`),temTribRegular:!!Q(t,`gTribRegular`),temCompraGov:Wn(e,`gCompraGov`)||Wn(e,`gTribCompraGov`),temRedBC:!!Q(t,`gRedBC`),vRedBCIBS:$(t,`gRedBC`,`vRedBCIBS`),vRedBCCBS:$(t,`gRedBC`,`vRedBCCBS`),indTransicao408:$(t,`gCBS`,`indTransicao408`)}}function Kn(e,t){let n=[zn(e)?e[`@nItem`]:void 0,zn(e)?$(e,`nItem`):void 0];for(let e of n)if(typeof e==`string`&&/^\d+$/.test(e.trim())&&Number(e)>0)return Number(e);return t}function qn(e,t){let n=Q(e,`prod`),r=Q(e,`imposto`),i=Vn(Q(r,`ICMS`)),a=Vn(Q(r,`PIS`)),o=Vn(Q(r,`COFINS`)),s=Q(r,`PISST`),c=Q(r,`COFINSST`),l=Q(r,`ICMSUFDest`),u=Q(e,`DFeReferenciado`),d=$(u,`nItem`);return{nItem:Kn(e,t),qCom:$(n,`qCom`),uCom:$(n,`uCom`),vUnCom:$(n,`vUnCom`),cstPis:$(a,`CST`),cstCofins:$(o,`CST`),refChave:$(u,`chaveAcesso`),refNItem:d&&/^\d+$/.test(d)?Number(d):null,cProd:$(n,`cProd`),xProd:$(n,`xProd`),ncm:$(n,`NCM`),cfop:$(n,`CFOP`),cProdANP:$(n,`comb`,`cProdANP`),indBemMovelUsado:$(n,`indBemMovelUsado`),vProd:Bn(n,`vProd`),vFrete:Bn(n,`vFrete`),vSeg:Bn(n,`vSeg`),vDesc:Bn(n,`vDesc`),vOutro:Bn(n,`vOutro`),temDI:!!Q(n,`DI`)||Array.isArray(n?.DI)&&n.DI.length>0,nDI:$(Q(n,`DI`),`nDI`)?.replace(/[^0-9A-Za-z]/g,``)??null,vAFRMM:Bn(Q(n,`DI`),`vAFRMM`),vII:Bn(r,`II`,`vII`),vPIS:Bn(a,`vPIS`),vPISST:Bn(s,`vPIS`),indSomaPISST:$(s,`indSomaPISST`)===`1`,vCOFINS:Bn(o,`vCOFINS`),vCOFINSST:Bn(c,`vCOFINS`),indSomaCOFINSST:$(c,`indSomaCOFINSST`)===`1`,vICMS:Bn(i,`vICMS`),vFCP:Bn(i,`vFCP`),vICMSUFDest:Bn(l,`vICMSUFDest`),vFCPUFDest:Bn(l,`vFCPUFDest`),vICMSMono:Bn(i,`vICMSMono`),vISSQN:Bn(r,`ISSQN`,`vISSQN`),vIS:Bn(r,`IS`,`vIS`),ibscbs:Gn(Q(r,`IBSCBS`))}}function Jn(e){let t=Q(e,`IBSCBSTot`);return t?{vBCIBSCBS:$(t,`vBCIBSCBS`),vIBSUF:$(t,`gIBS`,`gIBSUF`,`vIBSUF`),vIBSMun:$(t,`gIBS`,`gIBSMun`,`vIBSMun`),vIBS:$(t,`gIBS`,`vIBS`),vCBS:$(t,`gCBS`,`vCBS`),vDifUF:$(t,`gIBS`,`gIBSUF`,`vDif`),vDifMun:$(t,`gIBS`,`gIBSMun`,`vDif`),vDifCBS:$(t,`gCBS`,`vDif`),vDevTribUF:$(t,`gIBS`,`gIBSUF`,`vDevTrib`),vDevTribMun:$(t,`gIBS`,`gIBSMun`,`vDevTrib`),vDevTribCBS:$(t,`gCBS`,`vDevTrib`)}:null}function Yn(e){let t=/<NFe[\s>][\s\S]*<\/NFe>/.exec(e);return t?/^<NFe[^>]*xmlns=/.test(t[0])?t[0]:t[0].replace(`<NFe`,`<NFe xmlns="http://www.portalfiscal.inf.br/nfe"`):null}function Xn(e){let t=Rn.parse(e),n=Object.keys(t).find(e=>e!==`?xml`)??``,r=Q(t,`nfeProc`),i=Q(Q(r??t,`NFe`),`infNFe`);if(i){let t=Q(i,`ide`),n=$(t,`dhEmi`)??$(t,`dEmi`),a=($(i,`@Id`)??i[`@Id`]??``).replace(/^NFe/,``);if(!n||!/^\d{44}$/.test(a))throw Error(`NF-e sem chave de 44 dígitos ou sem data de emissão`);let o=Q(r,`protNFe`,`infProt`);return{tipo:`nfe`,documento:{chave:a,modelo:$(t,`mod`)??``,serie:$(t,`serie`),numero:$(t,`nNF`),dhEmi:n,competencia:n.slice(0,7),tpNF:$(t,`tpNF`),finNFe:$(t,`finNFe`),tpNFCredito:$(t,`tpNFCredito`),tpNFDebito:$(t,`tpNFDebito`),tpEnteGov:$(t,`gCompraGov`,`tpEnteGov`),pRedutor:$(t,`gCompraGov`,`pRedutor`),tpRegimeIBSCBS:$(Q(i,`emit`),`tpRegimeIBSCBS`),tpAmb:$(t,`tpAmb`),natOp:$(t,`natOp`),emit:Hn(Q(i,`emit`),!0),dest:Hn(Q(i,`dest`),!1),itens:(Array.isArray(i.det)?i.det:[]).map((e,t)=>qn(e,t+1)),totais:Jn(Q(i,`total`)),protocolo:o?{cStat:$(o,`cStat`),nProt:$(o,`nProt`),dhRecbto:$(o,`dhRecbto`)}:null,refNFe:(Array.isArray(t?.NFref)?t.NFref:[]).flatMap(e=>{let t=e.refNFe;return(Array.isArray(t)?t:[t]).filter(e=>typeof e==`string`&&/^\d{44}$/.test(e.trim())).map(e=>e.trim())})},xmlNFe:Yn(e)??``}}let a=Q(t,`NFSe`);if(a&&Q(a,`infNFSe`))return{tipo:`nfse`,documento:Fn(a)};let o=Q(t,`cteProc`),s=Q(o??t,`CTe`);if(s&&Q(s,`infCte`))return{tipo:`cte`,documento:Ln(s,o)};let c=Q(t,`evento`,`infEvento`,`pedRegEvento`,`infPedReg`),l=$(c,`chNFSe`),u=c?Object.keys(c).find(e=>/^e\d{6}$/.test(e)):void 0;if(l&&u)return{tipo:`evento`,documento:`nfse`,chave:l,tpEvento:u.slice(1),nProt:null,dhEvento:$(c,`dhEvento`),cStat:null};let d=Q(t,`procEventoCTe`),f=Q(d,`eventoCTe`,`infEvento`);if(d&&$(f,`chCTe`)&&$(f,`tpEvento`))return{tipo:`evento`,documento:`cte`,chave:$(f,`chCTe`),tpEvento:$(f,`tpEvento`),nProt:$(d,`retEventoCTe`,`infEvento`,`nProt`),dhEvento:$(f,`dhEvento`),cStat:$(d,`retEventoCTe`,`infEvento`,`cStat`)};let p=Q(t,`procEventoNFe`)??Q(t,`envEvento`)??Q(t,`evento`);if(p){let e=Q(p,`evento`,`infEvento`)??Q(p,`infEvento`),t=$(e,`chNFe`),n=$(e,`tpEvento`);if(t&&n)return{tipo:`evento`,chave:t,tpEvento:n,nProt:$(p,`retEvento`,`infEvento`,`nProt`),dhEvento:$(e,`dhEvento`)}}return{tipo:`desconhecido`,raiz:n}}var Zn=/* @__PURE__ */ e({ErroBancoMaisNovo:()=>rr,MIGRACOES:()=>tr,ULTIMA_VERSAO:()=>nr,aplicar:()=>sr,planejar:()=>or,temDados:()=>ar,versaoDoBanco:()=>ir});const Qn=e=>d(new URL(e,`file:///nucleo/src/db/migracoes.ts`),`utf8`);function $n(e){let t=e.prepare(`PRAGMA table_info(documento)`).all().map(e=>e.name);t.includes(`origem`)||e.exec(`ALTER TABLE documento ADD COLUMN origem TEXT NOT NULL DEFAULT 'xml' CHECK (origem IN ('xml', 'planilha-taxcel'))`),t.includes(`dados_origem`)||e.exec(`ALTER TABLE documento ADD COLUMN dados_origem TEXT`)}function er(e){let t=e.prepare(`SELECT id, xml_bruto FROM documento WHERE xml_bruto IS NOT NULL AND modelo IN ('55', '65')`).all(),n=e.prepare(`UPDATE item SET q_com = ?, u_com = ?, v_un_com = ?, cst_pis = ?, cst_cofins = ?, v_pis = ?, v_cofins = ? WHERE documento_id = ? AND n_item = ?`);for(let e of t){let t;try{t=Xn(e.xml_bruto)}catch{continue}if(t.tipo===`nfe`)for(let r of t.documento.itens)n.run(r.qCom??null,r.uCom??null,r.vUnCom??null,r.cstPis??null,r.cstCofins??null,r.vPIS??null,r.vCOFINS??null,e.id,r.nItem)}}const tr=[{versao:1,nome:`esquema-inicial`,sql:Qn(`./schema.sql`),depois:$n},{versao:2,nome:`dados-do-aplicativo`,sql:Qn(`./migracoes/002-dados-do-aplicativo.sql`)},{versao:3,nome:`servicos-e-fretes`,sql:Qn(`./migracoes/003-servicos-e-fretes.sql`)},{versao:4,nome:`conferencia-de-servicos`,sql:Qn(`./migracoes/004-conferencia-de-servicos.sql`)},{versao:5,nome:`servicos-no-credito-e-apuracao`,sql:Qn(`./migracoes/005-servicos-no-credito-e-apuracao.sql`)},{versao:6,nome:`pdf-das-notas`,sql:Qn(`./migracoes/006-pdf-das-notas.sql`)},{versao:7,nome:`pdf-varias-notas`,sql:Qn(`./migracoes/007-pdf-varias-notas.sql`)},{versao:8,nome:`prenota`,sql:Qn(`./migracoes/008-prenota.sql`)},{versao:9,nome:`andamento-das-divergencias`,sql:Qn(`./migracoes/009-andamento-das-divergencias.sql`)},{versao:10,nome:`apuracao-declarada`,sql:Qn(`./migracoes/010-apuracao-declarada.sql`)},{versao:11,nome:`pdf-sem-extrato`,sql:Qn(`./migracoes/011-pdf-sem-extrato.sql`)},{versao:12,nome:`padrao-cfop`,sql:Qn(`./migracoes/012-padrao-cfop.sql`)},{versao:13,nome:`sped`,sql:Qn(`./migracoes/013-sped.sql`)},{versao:14,nome:`avaliacao-assistente`,sql:Qn(`./migracoes/014-avaliacao-assistente.sql`)},{versao:15,nome:`biblioteca-validacao`,sql:Qn(`./migracoes/015-biblioteca-validacao.sql`)},{versao:16,nome:`credito-estoque-base`,sql:Qn(`./migracoes/016-itens-pis-cofins.sql`),depois:er}],nr=tr.at(-1).versao;var rr=class extends Error{versaoDoBanco;versaoSuportada;constructor(e,t){super(`Este banco de dados foi criado por uma versão mais nova do programa (esquema ${e}; esta versão entende até o ${t}). Atualize o programa para abri-lo. O banco não foi alterado.`),this.name=`ErroBancoMaisNovo`,this.versaoDoBanco=e,this.versaoSuportada=t}};const ir=e=>e.prepare(`PRAGMA user_version`).get().user_version,ar=e=>e.prepare(`SELECT count(*) n FROM sqlite_master WHERE type = 'table' AND name NOT LIKE 'sqlite_%'`).get().n>0;function or(e,t=tr){let n=t.at(-1).versao,r=ir(e);if(r>n)throw new rr(r,n);return{atual:r,alvo:n,pendentes:t.filter(e=>e.versao>r)}}function sr(e,t,n={}){if(t.length!==0){e.exec(`CREATE TABLE IF NOT EXISTS migracao (versao INTEGER PRIMARY KEY, nome TEXT NOT NULL, aplicada_em TEXT NOT NULL, versao_app TEXT NOT NULL, sha256 TEXT NOT NULL)`);for(let r of t){e.exec(`BEGIN`);try{e.exec(r.sql),r.depois?.(e),e.prepare(`INSERT INTO migracao (versao, nome, aplicada_em, versao_app, sha256) VALUES (?,?,?,?,?)`).run(r.versao,r.nome,(/* @__PURE__ */ new Date()).toISOString(),V,B(`sha256`).update(r.sql).digest(`hex`)),e.exec(`PRAGMA user_version = ${r.versao}`),e.exec(`COMMIT`)}catch(t){try{e.exec(`ROLLBACK`)}catch{}throw Error(`Falha ao atualizar o banco para o esquema ${r.versao} (${r.nome}): ${t.message}. O banco foi mantido na versão anterior${n.backup?`; cópia de segurança em ${n.backup}`:``}.`)}}}}export{b as A,te as C,ee as D,_ as E,m as M,S as N,d as O,g as P,E as S,f as T,P as _,ar as a,re as b,Xn as c,V as d,H as f,ge as g,_e as h,or as i,v as j,p as k,Kn as l,he as m,sr as n,ir as o,B as p,Zn as r,Yn as s,nr as t,kn as u,me as v,y as w,T as x,ne as y};
