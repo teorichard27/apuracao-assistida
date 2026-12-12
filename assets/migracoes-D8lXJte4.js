@@ -1,4 +1,4 @@
-import{a as e,i as t,n,r,s as i}from"./nucleo.worker-Cq1uEX28.js";const a=[/* #__PURE__ */ Object.assign({"../../packages/nucleo/src/apuracao/devolucoes.ts":`import { Decimal } from 'decimal.js';\r
+import{a as e,i as t,n,r,s as i}from"./nucleo.worker-D0b368Dl.js";const a=[/* #__PURE__ */ Object.assign({"../../packages/nucleo/src/apuracao/devolucoes.ts":`import { Decimal } from 'decimal.js';\r
 import type { DatabaseSync } from 'node:sqlite';\r
 import { consultar, type Contexto } from '../auditoria/base.ts';\r
 import type { Documento, Item } from '../dominio/documento.ts';\r
@@ -6342,358 +6342,382 @@ export function codigosDoAnexo(db: DatabaseSync, ix: DatabaseSync | null, anexo:
   }
   return { titulo: doc.titulo, situacao: situacaoDe(r.regra.status, Boolean(r.regra.provisoria)), codigos };
 }
-`,"../../packages/nucleo/src/estoque/credito.ts":`// Motor do crédito presumido de CBS sobre o estoque de 31/12/2026 — etapa 5 de docs/DESENHO-CREDITO-ESTOQUE.md.
-// Base legal: LC 214/2025, arts. 381 a 383; Decreto 12.955/2026, arts. 605 a 613 (redação do Decreto 13.194/2026).
-// REGRAS PROVISÓRIAS (rascunho): as decisões abaixo seguem o desenho e as decisões do responsável de 12/12/2026 e
-// precisam de validação antes de o crédito ser usado. Nenhum valor é suposto: o que não se comprova fica em "revisar".
-import type { DatabaseSync } from 'node:sqlite';
-import { Decimal } from 'decimal.js';
-import { obterEmpresa, type CriterioCusto, type RegimePisCofins } from '../dados/empresas.ts';
-import { adicionarAjuste } from '../apuracao/executar.ts';
-import { transacao } from '../db/banco.ts';
-import { dataSped } from '../sped/leitor.ts';
-import { DATA_INVENTARIO, TIPO_ITEM, type Inventario, type ItemInventario } from './inventario.ts';
-
-export const PERCENTUAL_NACIONAL = '0.0925'; // art. 381, § 3º, I
-export const PRAZO_APROPRIACAO = '2027-06'; // art. 381, § 4º, I
-export const PARCELAS = 12; // art. 381, § 4º, II
-const BL = {
-  hipI: 'LC 214/2025, art. 381, I; Decreto 12.955/2026, art. 605, I',
-  hipII: 'LC 214/2025, art. 381, II; Decreto 12.955/2026, art. 605, II',
-  hipIII: 'LC 214/2025, art. 381, III; Decreto 12.955/2026, art. 605, III',
-  excl: 'LC 214/2025, art. 381, § 1º; Decreto 12.955/2026, art. 607, § 1º',
-  terceiros: 'Decreto 12.955/2026, art. 606, § 1º',
-  documento: 'Decreto 12.955/2026, art. 606, § 2º',
-  acabado: 'Decreto 12.955/2026, art. 609, § 2º',
-  valor: 'LC 214/2025, art. 381, § 3º; Decreto 12.955/2026, arts. 607, § 3º, e 609',
-  manual: 'decisão manual registrada (Decreto 12.955/2026, art. 606, § 3º — memória de cálculo)',
-};
-
-/** Classe de uma compra pelo CST de PIS/COFINS. */
-type Classe = 'mono_st' | 'excluido' | 'tributado' | 'duvida';
-
-/** CST do fornecedor (saída, no XML da NF-e): 04 monofásico, 05 ST, 06 alíquota zero, 07 isenta, 08 sem incidência, 09 suspensão. */
-function classeFornecedor(cst: string): Classe {
-  if (cst === '04' || cst === '05') return 'mono_st';
-  if (['06', '07', '08', '09'].includes(cst)) return 'excluido';
-  if (/^\\d\\d$/.test(cst) && Number(cst) <= 3 || cst === '49' || cst === '99') return 'tributado';
-  return 'duvida';
-}
-/** CST da própria empresa na entrada (C170 do SPED), usado só quando não há o XML: 75 ST; 71, 72, 74 isenção/suspensão/sem incidência; 73 pode ser monofásico. */
-function classeEntrada(cst: string): Classe {
-  if (cst === '75') return 'mono_st';
-  if (['71', '72', '74'].includes(cst)) return 'excluido';
-  if (/^(5[0-6]|6[0-6]|70)$/.test(cst)) return 'tributado';
-  return 'duvida';
-}
-
-export interface Compra {
-  chave: string | null;
-  nItem: number | null;
-  data: string; // AAAA-MM-DD
-  qtd: string;
-  cfop: string | null;
-  cst: string | null;
-  /** De onde veio o CST: 'nota' (XML do fornecedor) ou 'sped' (C170 da empresa). */
-  fonteCst: 'nota' | 'sped' | null;
-  classe: Classe;
-  importacao: boolean;
-  /** PIS + COFINS do item no XML (na importação: PIS/COFINS-Importação). */
-  pisCofins: string | null;
-}
-
-/** Compras do item: primeiro pelo C170 de entrada do SPED (código da empresa), depois pelo código do produto na NF-e. */
-export function comprasDoItem(db: DatabaseSync, empresa: string, codItem: string, data = DATA_INVENTARIO): Compra[] {
-  const xmlItem = db.prepare(\`SELECT i.cst_pis, i.cfop, i.v_pis, i.v_cofins FROM item i JOIN documento d ON d.id = i.documento_id
-    WHERE d.chave = ? AND i.n_item = ? AND d.situacao = 'ativo'\`);
-  const vistas = new Set<string>();
-  const out: Compra[] = [];
-  const docs = db.prepare(\`SELECT d.chave, d.dt_doc, d.dt_e_s, d.itens_json FROM sped_documento d JOIN sped_arquivo a ON a.id = d.arquivo_id
-    WHERE d.registro = 'C100' AND d.ind_oper = '0' AND (d.estabelecimento = ? OR a.cnpj = ?) AND d.cod_sit IN ('00', '01', '06', '07', '08')\`).all(empresa, empresa) as { chave: string | null; dt_doc: string | null; dt_e_s: string | null; itens_json: string }[];
-  for (const d of docs) {
-    const dt = dataSped(d.dt_e_s || d.dt_doc || '');
-    if (!dt || dt > data) continue;
-    for (const it of JSON.parse(d.itens_json) as { campos: Record<string, string> }[]) {
-      const c = it.campos;
-      if ((c.COD_ITEM ?? '').trim() !== codItem) continue;
-      const nItem = Number(c.NUM_ITEM) || null;
-      const id = \`\${d.chave ?? dt}|\${nItem}\`;
-      if (vistas.has(id)) continue; // a mesma nota na EFD ICMS/IPI e na EFD Contribuições, ou em retificadora
-      vistas.add(id);
-      const x = d.chave && nItem ? (xmlItem.get(d.chave, nItem) as { cst_pis: string | null; cfop: string | null; v_pis: string | null; v_cofins: string | null } | undefined) : undefined;
-      const cstNota = x?.cst_pis?.trim() || null;
-      const cstSped = c.CST_PIS?.trim() || null;
-      const cfop = c.CFOP?.trim() || x?.cfop || null;
-      out.push({
-        chave: d.chave, nItem, data: dt, qtd: (c.QTD ?? '0').replace(/\\./g, '').replace(',', '.') || '0', cfop,
-        cst: cstNota ?? cstSped, fonteCst: cstNota ? 'nota' : cstSped ? 'sped' : null,
-        classe: cstNota ? classeFornecedor(cstNota) : cstSped ? classeEntrada(cstSped) : 'duvida',
-        importacao: (cfop ?? '').startsWith('3'),
-        pisCofins: x && (x.v_pis || x.v_cofins) ? new Decimal(x.v_pis || 0).plus(x.v_cofins || 0).toFixed(2) : null,
-      });
-    }
-  }
-  if (out.length) return out;
-  // Sem SPED: o código do item na NF-e de entrada (vale quando a empresa usa o mesmo código do fornecedor).
-  const xml = db.prepare(\`SELECT d.chave, substr(d.dh_emissao, 1, 10) data, i.n_item, i.q_com, i.cfop, i.cst_pis, i.v_pis, i.v_cofins FROM item i JOIN documento d ON d.id = i.documento_id
-    WHERE d.empresa_cnpj = ? AND d.papel IN ('entrada_terceiros', 'entrada_propria') AND d.situacao = 'ativo' AND i.c_prod = ? AND substr(d.dh_emissao, 1, 10) <= ?\`).all(empresa, codItem, data) as { chave: string; data: string; n_item: number; q_com: string | null; cfop: string | null; cst_pis: string | null; v_pis: string | null; v_cofins: string | null }[];
-  return xml.map((x) => ({
-    chave: x.chave, nItem: x.n_item, data: x.data, qtd: x.q_com ?? '0', cfop: x.cfop, cst: x.cst_pis, fonteCst: x.cst_pis ? 'nota' as const : null,
-    classe: x.cst_pis ? classeFornecedor(x.cst_pis) : 'duvida' as Classe, importacao: (x.cfop ?? '').startsWith('3'),
-    pisCofins: x.v_pis || x.v_cofins ? new Decimal(x.v_pis || 0).plus(x.v_cofins || 0).toFixed(2) : null,
-  }));
-}
-
-/** Escolhe as compras que comprovam o estoque: PEPS = as mais recentes até cobrir a quantidade; custo médio = todas de 2026 (ou, sem elas, as mais recentes). */
-export function escolherCompras(compras: Compra[], qtd: string, criterio: CriterioCusto): Compra[] {
-  const recentes = [...compras].sort((a, b) => b.data.localeCompare(a.data));
-  if (criterio === 'custo_medio') {
-    const ano = recentes.filter((c) => c.data >= '2026-01-01');
-    if (ano.length) return ano;
-  }
-  const out: Compra[] = [];
-  let soma = new Decimal(0);
-  for (const c of recentes) { out.push(c); soma = soma.plus(c.qtd || 0); if (soma.gte(qtd || 0)) break; }
-  return out;
-}
-
-export interface Decisao { decisao: 'entra' | 'nao_entra'; origem: 'nacional' | 'importado' | null; valorInformado: string | null; creditoImportado: string | null; justificativa: string; por: string; em: string }
-
-export interface ItemCalculado {
-  linha: number; codItem: string; descricao: string | null; ncm: string | null; tipoItem: string | null; unid: string | null; qtd: string;
-  valor: string; origem: 'nacional' | 'importado' | null; situacao: 'entra' | 'nao_entra' | 'revisar'; hipotese: 'I' | 'II' | 'III' | null;
-  motivo: string; baseLegal: string; baseCredito: string; credito: string; compras: Compra[]; decisaoManual: boolean;
-}
-
-export interface Parametros { regime: RegimePisCofins; criterio: CriterioCusto; percentualMisto: string | null }
-
-const d2 = (v: Decimal.Value): string => new Decimal(v).toDecimalPlaces(2, Decimal.ROUND_HALF_UP).toFixed(2);
-
-/** Classifica um item do inventário e calcula o crédito. Pura: recebe as compras já levantadas. */
-export function classificarItem(it: ItemInventario, compras: Compra[], p: Parametros, decisao: Decisao | null): ItemCalculado {
-  const valor = it.vlItemIr ?? it.vlItem;
-  const base = { linha: it.linha, codItem: it.codItem, descricao: it.descricao, ncm: it.ncm, tipoItem: it.tipoItem, unid: it.unid, qtd: it.qtd, valor, compras, decisaoManual: false };
-  const origemCompras = compras.length ? (compras.every((c) => c.importacao) ? 'importado' : compras.some((c) => c.importacao) ? null : 'nacional') : null;
-  const origem = it.origem ?? origemCompras;
-  const fora = (motivo: string, baseLegal: string): ItemCalculado => ({ ...base, origem, situacao: 'nao_entra', hipotese: null, motivo, baseLegal, baseCredito: '0.00', credito: '0.00' });
-  const revisar = (motivo: string, baseLegal: string): ItemCalculado => ({ ...base, origem, situacao: 'revisar', hipotese: null, motivo, baseLegal, baseCredito: '0.00', credito: '0.00' });
-
-  if (decisao) {
-    if (decisao.decisao === 'nao_entra') return { ...fora(\`Decisão manual: \${decisao.justificativa} (\${decisao.por})\`, BL.manual), decisaoManual: true };
-    const orig = decisao.origem ?? origem;
-    const v = decisao.valorInformado ?? valor;
-    if (orig === 'importado') {
-      if (!decisao.creditoImportado) return { ...revisar('Decisão manual de incluir item importado sem o valor de PIS/COFINS-Importação pago', BL.valor), decisaoManual: true };
-      return { ...base, valor: v, origem: orig, situacao: 'entra', hipotese: null, motivo: \`Decisão manual: \${decisao.justificativa} (\${decisao.por})\`, baseLegal: BL.manual, baseCredito: '0.00', credito: d2(decisao.creditoImportado), decisaoManual: true };
-    }
-    return { ...base, valor: v, origem: orig ?? 'nacional', situacao: 'entra', hipotese: null, motivo: \`Decisão manual: \${decisao.justificativa} (\${decisao.por})\`, baseLegal: BL.manual, baseCredito: d2(v), credito: d2(new Decimal(v).times(PERCENTUAL_NACIONAL)), decisaoManual: true };
-  }
-
-  if (it.indProp === '2') return fora('Bem de terceiros em poder da empresa', BL.terceiros);
-  if (it.tipoItem === '07' || it.tipoItem === '08' || it.tipoItem === '09') return fora(\`\${TIPO_ITEM[it.tipoItem]}: não dá direito ao crédito\`, BL.excl);
-  if (it.tipoItem === '03' || it.tipoItem === '04') return revisar(\`\${TIPO_ITEM[it.tipoItem]}: informe o custo só da matéria-prima e da embalagem\`, BL.acabado);
-  if (new Decimal(valor).lte(0)) return fora('Item sem valor no inventário', BL.valor);
-  if (p.regime === 'nao_informado') return revisar('Informe o regime de PIS/Cofins da empresa em 2026 no cadastro', BL.hipI);
-  if (!compras.length) return revisar('Nenhuma nota de compra encontrada para o item (SPED nem XML)', BL.documento);
-  if (origem === null) return revisar('Compras nacionais e importadas para o mesmo item: separe a origem', BL.valor);
-  const classes = new Set(compras.map((c) => c.classe));
-  if (classes.size > 1) return revisar(\`As compras do item têm tratamentos de PIS/COFINS diferentes (CST \${[...new Set(compras.map((c) => c.cst ?? '?'))].join(', ')})\`, BL.excl);
-  const classe = [...classes][0] as Classe;
-  if (classe === 'duvida') return revisar(\`CST de PIS/COFINS da compra não permite decidir (\${[...new Set(compras.map((c) => c.cst ?? 'não informado'))].join(', ')})\`, BL.excl);
-  if (classe === 'excluido') return fora(\`Compra com alíquota zero, isenção, suspensão ou sem incidência de PIS/COFINS (CST \${compras[0]?.cst})\`, BL.excl);
-
-  let hipotese: 'I' | 'II' | 'III';
-  let fracao = new Decimal(1);
-  if (classe === 'mono_st') hipotese = 'II';
-  else if (p.regime === 'cumulativo') hipotese = 'I';
-  else if (p.regime === 'nao_cumulativo') return fora('Compra tributada no regime não cumulativo: já deu crédito de PIS/COFINS', BL.hipI);
-  else {
-    if (p.percentualMisto === null) return revisar('Regime misto: informe o percentual de 2026 sem crédito (rateio)', BL.hipIII);
-    hipotese = 'III';
-    fracao = new Decimal(p.percentualMisto).div(100);
-  }
-  const baseLegal = hipotese === 'I' ? BL.hipI : hipotese === 'II' ? BL.hipII : BL.hipIII;
-  const motHip = hipotese === 'II' ? \`Compra monofásica ou com substituição tributária (CST \${compras[0]?.cst}); conferir se o produto está nas leis do art. 381, II\`
-    : hipotese === 'I' ? 'Empresa no regime cumulativo em 2026: compra sem crédito de PIS/COFINS'
-    : \`Regime misto: parcela de \${p.percentualMisto}% sem crédito em 2026\`;
-  if (origem === 'importado') {
-    const pago = compras.reduce((t, c) => t.plus(c.pisCofins ?? 0), new Decimal(0));
-    const qtdCompras = compras.reduce((t, c) => t.plus(c.qtd || 0), new Decimal(0));
-    if (pago.lte(0) || qtdCompras.lte(0)) return revisar('Item importado sem o PIS/COFINS-Importação pago na nota de importação', BL.valor);
-    const prop = Decimal.min(1, new Decimal(it.qtd || 0).div(qtdCompras));
-    const cred = pago.times(prop).times(fracao);
-    return { ...base, origem, situacao: 'entra', hipotese, motivo: \`\${motHip}. Importado: PIS/COFINS-Importação pagos proporcionais à quantidade em estoque; conferir o adicional da COFINS-Importação (vedado)\`, baseLegal: \`\${baseLegal}; \${BL.valor}\`, baseCredito: '0.00', credito: d2(cred) };
-  }
-  const bc = new Decimal(valor).times(fracao);
-  return { ...base, origem, situacao: 'entra', hipotese, motivo: motHip, baseLegal: \`\${baseLegal}; \${BL.valor}\`, baseCredito: d2(bc), credito: d2(bc.times(PERCENTUAL_NACIONAL)) };
-}
-
-export interface ResultadoCalculo {
-  calculoId: number; empresa: string; regime: RegimePisCofins; criterio: CriterioCusto; totalInventario: string;
-  baseNacional: string; creditoNacional: string; creditoImportado: string; creditoTotal: string;
-  itens: { entra: number; revisar: number; naoEntra: number }; avisos: string[]; provisorio: true;
-}
-
-/** Calcula e grava o crédito de uma empresa a partir do inventário. */
-export function calcularCreditoEstoque(db: DatabaseSync, empresa: string, inv: Inventario, op: { por: string; percentualMisto?: string | null; fontePercentual?: string | null }): ResultadoCalculo {
-  if (!op.por.trim()) throw new Error('informe o responsável pelo cálculo');
-  const emp = obterEmpresa(db, empresa);
-  if (!emp) throw new Error(\`empresa \${empresa} não cadastrada\`);
-  const pct = op.percentualMisto?.toString().trim().replace(',', '.') || null;
-  if (pct !== null && (!/^\\d+(\\.\\d+)?$/.test(pct) || Number(pct) > 100)) throw new Error('percentual do regime misto deve ser um número de 0 a 100');
-  if (emp.regimePisCofins2026 === 'misto' && pct !== null && !op.fontePercentual?.trim()) throw new Error('informe a fonte do percentual do regime misto (ex.: EFD Contribuições de 2026, rateio)');
-  const avisos = [...inv.avisos];
-  if (emp.criterioCusto === 'nao_informado') avisos.push('Critério de custo não informado no cadastro: as notas foram escolhidas como PEPS (compras mais recentes)');
-  if (emp.regimePisCofins2026 === 'nao_informado') avisos.push('Regime de PIS/Cofins de 2026 não informado no cadastro: os itens ficaram em revisar');
-  const criterio: CriterioCusto = emp.criterioCusto === 'nao_informado' ? 'peps' : emp.criterioCusto;
-  const decisoes = new Map((db.prepare('SELECT * FROM estoque_decisao WHERE empresa_cnpj = ? AND data_inv = ?').all(emp.cnpj, inv.dtInv) as { cod_item: string; decisao: 'entra' | 'nao_entra'; origem: 'nacional' | 'importado' | null; valor_informado: string | null; credito_importado: string | null; justificativa: string; por: string; em: string }[])
-    .map((d) => [d.cod_item, { decisao: d.decisao, origem: d.origem, valorInformado: d.valor_informado, creditoImportado: d.credito_importado, justificativa: d.justificativa, por: d.por, em: d.em } satisfies Decisao]));
-  const p: Parametros = { regime: emp.regimePisCofins2026, criterio, percentualMisto: emp.regimePisCofins2026 === 'misto' ? pct : null };
-  const itens = inv.itens.map((it) => classificarItem(it, escolherCompras(comprasDoItem(db, emp.cnpj, it.codItem, inv.dtInv), it.qtd, criterio), p, decisoes.get(it.codItem) ?? null));
-  const soma = (f: (i: ItemCalculado) => boolean, campo: 'baseCredito' | 'credito'): Decimal => itens.filter((i) => i.situacao === 'entra' && f(i)).reduce((t, i) => t.plus(i[campo]), new Decimal(0));
-  const baseNac = soma((i) => i.origem !== 'importado', 'baseCredito');
-  const credNac = soma((i) => i.origem !== 'importado', 'credito');
-  const credImp = soma((i) => i.origem === 'importado', 'credito');
-  const total = credNac.plus(credImp);
-  const conta = { entra: itens.filter((i) => i.situacao === 'entra').length, revisar: itens.filter((i) => i.situacao === 'revisar').length, naoEntra: itens.filter((i) => i.situacao === 'nao_entra').length };
-  const id = transacao(db, () => {
-    const r = db.prepare(\`INSERT INTO estoque_calculo (empresa_cnpj, data_inv, fonte, arquivo_nome, sped_arquivo_id, regime_pis_cofins, criterio_custo, percentual_misto, fonte_percentual, total_inventario,
-        base_nacional, credito_nacional, credito_importado, credito_total, itens_entra, itens_revisar, itens_nao_entra, avisos_json, calculado_em, calculado_por) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)\`)
-      .run(emp.cnpj, inv.dtInv, inv.fonte, inv.nomeArquivo, inv.arquivoId, emp.regimePisCofins2026, emp.criterioCusto, p.percentualMisto, op.fontePercentual?.trim() || null, d2(inv.vlInv),
-        d2(baseNac), d2(credNac), d2(credImp), d2(total), conta.entra, conta.revisar, conta.naoEntra, JSON.stringify(avisos), new Date().toISOString(), op.por.trim());
-    const cid = Number(r.lastInsertRowid);
-    const ins = db.prepare(\`INSERT INTO estoque_item (calculo_id, linha, cod_item, descricao, ncm, tipo_item, unid, qtd, valor, origem, situacao, hipotese, motivo, base_legal, base_credito, credito, compras_json, decisao_manual)
-      VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)\`);
-    for (const i of itens) ins.run(cid, i.linha, i.codItem, i.descricao, i.ncm, i.tipoItem, i.unid, i.qtd, i.valor, i.origem, i.situacao, i.hipotese, i.motivo, i.baseLegal, i.baseCredito, i.credito, JSON.stringify(i.compras), i.decisaoManual ? 1 : 0);
-    return cid;
-  });
-  return { calculoId: id, empresa: emp.cnpj, regime: emp.regimePisCofins2026, criterio: emp.criterioCusto, totalInventario: d2(inv.vlInv), baseNacional: d2(baseNac), creditoNacional: d2(credNac), creditoImportado: d2(credImp), creditoTotal: d2(total), itens: conta, avisos, provisorio: true };
-}
-
-/** Registra a decisão manual de um item (vale nos próximos cálculos da mesma empresa e data). */
-export function decidirItem(db: DatabaseSync, d: { empresa: string; dataInv?: string; codItem: string; decisao: 'entra' | 'nao_entra'; origem?: 'nacional' | 'importado' | null; valorInformado?: string | null; creditoImportado?: string | null; justificativa: string; por: string }): void {
-  if (!d.justificativa.trim() || !d.por.trim()) throw new Error('toda decisão manual precisa de justificativa e responsável');
-  if (!['entra', 'nao_entra'].includes(d.decisao)) throw new Error('decisão deve ser "entra" ou "nao_entra"');
-  for (const [k, v] of [['valor informado', d.valorInformado], ['crédito de importação', d.creditoImportado]] as const) {
-    if (v != null && v !== '' && !/^\\d+(\\.\\d{1,2})?$/.test(String(v))) throw new Error(\`\${k} deve ser decimal com até 2 casas (ex.: 1500.00)\`);
-  }
-  if (d.decisao === 'entra' && d.origem === 'importado' && !d.creditoImportado) throw new Error('item importado: informe o PIS/COFINS-Importação pago que cabe ao estoque');
-  db.prepare(\`INSERT INTO estoque_decisao (empresa_cnpj, data_inv, cod_item, decisao, origem, valor_informado, credito_importado, justificativa, por, em) VALUES (?,?,?,?,?,?,?,?,?,?)
-    ON CONFLICT (empresa_cnpj, data_inv, cod_item) DO UPDATE SET decisao = excluded.decisao, origem = excluded.origem, valor_informado = excluded.valor_informado,
-      credito_importado = excluded.credito_importado, justificativa = excluded.justificativa, por = excluded.por, em = excluded.em\`)
-    .run(d.empresa, d.dataInv ?? DATA_INVENTARIO, d.codItem, d.decisao, d.origem ?? null, d.valorInformado || null, d.creditoImportado || null, d.justificativa.trim(), d.por.trim(), new Date().toISOString());
-}
-
-export function removerDecisao(db: DatabaseSync, empresa: string, codItem: string, dataInv = DATA_INVENTARIO): void {
-  db.prepare('DELETE FROM estoque_decisao WHERE empresa_cnpj = ? AND data_inv = ? AND cod_item = ?').run(empresa, dataInv, codItem);
-}
-
-const somarMes = (comp: string, n: number): string => { const [a, m] = comp.split('-').map(Number) as [number, number]; const t = a * 12 + (m - 1) + n; return \`\${Math.floor(t / 12)}-\${String((t % 12) + 1).padStart(2, '0')}\`; };
-
-/** Parcelas mensais iguais a partir do mês seguinte ao da apropriação; a última absorve o arredondamento (art. 381, § 4º, II). */
-export function parcelas(total: string, apropriacao: string): { competencia: string; valor: string }[] {
-  const t = new Decimal(total);
-  const p = t.div(PARCELAS).toDecimalPlaces(2, Decimal.ROUND_DOWN);
-  return Array.from({ length: PARCELAS }, (_, i) => ({ competencia: somarMes(apropriacao, i + 1), valor: (i === PARCELAS - 1 ? t.minus(p.times(PARCELAS - 1)) : p).toFixed(2) }));
-}
-
-/** Apropria o crédito de um cálculo: lança as 12 parcelas como ajustes de crédito de CBS (valor negativo reduz o saldo). */
-export function apropriarCredito(db: DatabaseSync, calculoId: number, competencia: string, por: string): { ajustes: number[]; parcelas: { competencia: string; valor: string }[] } {
-  if (!/^\\d{4}-(0[1-9]|1[0-2])$/.test(competencia)) throw new Error('competência da apropriação inválida (use AAAA-MM)');
-  if (competencia < '2027-01' || competencia > PRAZO_APROPRIACAO) throw new Error('o crédito deve ser apropriado de janeiro a junho de 2027 (LC 214/2025, art. 381, § 4º, I)');
-  const c = db.prepare('SELECT * FROM estoque_calculo WHERE id = ?').get(calculoId) as { empresa_cnpj: string; credito_total: string; itens_revisar: number; apropriado_em: string | null } | undefined;
-  if (!c) throw new Error(\`cálculo \${calculoId} não encontrado\`);
-  if (c.apropriado_em) throw new Error(\`este cálculo já foi apropriado em \${c.apropriado_em}\`);
-  const outro = db.prepare('SELECT id FROM estoque_calculo WHERE empresa_cnpj = ? AND apropriado_em IS NOT NULL').get(c.empresa_cnpj) as { id: number } | undefined;
-  if (outro) throw new Error(\`a empresa já tem o crédito apropriado pelo cálculo \${outro.id}: revogue as parcelas dele antes\`);
-  if (c.itens_revisar > 0) throw new Error(\`há \${c.itens_revisar} item(ns) em revisar: decida cada um e calcule de novo antes de apropriar\`);
-  if (new Decimal(c.credito_total).lte(0)) throw new Error('não há crédito a apropriar');
-  const lista = parcelas(c.credito_total, competencia);
-  return transacao(db, () => {
-    const ajustes = lista.map((p, i) => adicionarAjuste(db, {
-      empresa: c.empresa_cnpj, competencia: p.competencia, tributo: 'CBS', valor: \`-\${p.valor}\`, tipo: 'credito_presumido_estoque',
-      descricao: \`Crédito presumido sobre o estoque de 31/12/2026 — parcela \${i + 1}/\${PARCELAS} (cálculo \${calculoId}, apropriado em \${competencia})\`,
-      fundamentacao: 'LC 214/2025, art. 381, § 4º, II e III; Decreto 12.955/2026, art. 607, § 4º (regra provisória)', por,
-    }));
-    db.prepare('UPDATE estoque_calculo SET apropriado_em = ?, apropriado_registro = ?, apropriado_por = ? WHERE id = ?').run(competencia, new Date().toISOString(), por, calculoId);
-    return { ajustes, parcelas: lista };
-  });
-}
-`,"../../packages/nucleo/src/estoque/estorno.ts":`// Estorno do crédito presumido de CBS sobre o estoque pelas devoluções de compra feitas a partir de 01/01/2027
-// (Decreto 12.955/2026, art. 611). REGRA PROVISÓRIA: proporção da quantidade devolvida sobre a quantidade do inventário,
-// limitada ao crédito do item. Devolução que cita nota de compra de 2027 em diante não é do estoque de abertura e fica de fora.
-import type { DatabaseSync } from 'node:sqlite';
-import { Decimal } from 'decimal.js';
-import { adicionarAjuste } from '../apuracao/executar.ts';
-import { refsDaNota } from '../apuracao/devolucoes.ts';
-import { transacao } from '../db/banco.ts';
-
-/** CFOP de devolução de compra (para comercialização, industrialização, com ST, combustíveis): 5/6/7 + 201, 202, 208-210, 410-413, 660-662. */
-export const CFOP_DEVOLUCAO_COMPRA = /^[567](20[12]|20[89]|210|41[0-3]|66[0-2])$/;
-const BASE = 'Decreto 12.955/2026, art. 611 (regra provisória)';
-
-export interface Estorno {
-  chave: string; nItem: number; numero: string | null; data: string; competencia: string; codItem: string; descricao: string | null; cfop: string;
-  qtd: string; valor: string; situacao: 'pendente' | 'lancado' | 'fora';
-  motivo: string; ajusteId: number | null;
-}
-
-/** Devoluções de compra da empresa desde 01/01/2027 que atingem itens que entraram no crédito apropriado. */
-export function estornosDoEstoque(db: DatabaseSync, calculoId: number): { calculo: number; estornos: Estorno[]; totalPendente: string; totalLancado: string } {
-  const c = db.prepare('SELECT empresa_cnpj, apropriado_em FROM estoque_calculo WHERE id = ?').get(calculoId) as { empresa_cnpj: string; apropriado_em: string | null } | undefined;
-  if (!c) throw new Error(\`cálculo \${calculoId} não encontrado\`);
-  const itens = new Map((db.prepare("SELECT cod_item, qtd, credito FROM estoque_item WHERE calculo_id = ? AND situacao = 'entra' AND CAST(credito AS REAL) > 0").all(calculoId) as { cod_item: string; qtd: string; credito: string }[]).map((i) => [i.cod_item, i]));
-  if (!itens.size) return { calculo: calculoId, estornos: [], totalPendente: '0.00', totalLancado: '0.00' };
-  const lancados = new Map((db.prepare('SELECT chave, n_item, valor, ajuste_id FROM estoque_estorno').all() as { chave: string; n_item: number; valor: string; ajuste_id: number }[]).map((e) => [\`\${e.chave}|\${e.n_item}\`, e]));
-  const devs = db.prepare(\`SELECT d.chave, d.numero, substr(d.dh_emissao, 1, 10) data, d.competencia, d.dados_json, d.xml_bruto, i.n_item, i.c_prod, i.x_prod, i.cfop, i.q_com
-    FROM item i JOIN documento d ON d.id = i.documento_id
-    WHERE d.empresa_cnpj = ? AND d.papel = 'saida' AND d.situacao = 'ativo' AND substr(d.dh_emissao, 1, 10) >= '2027-01-01'
-    ORDER BY d.dh_emissao, i.n_item\`).all(c.empresa_cnpj) as { chave: string; numero: string | null; data: string; competencia: string; dados_json: string; xml_bruto: string | null; n_item: number; c_prod: string | null; x_prod: string | null; cfop: string | null; q_com: string | null }[];
-  const dataCompra = db.prepare('SELECT substr(dh_emissao, 1, 10) data FROM documento WHERE chave = ?');
-  const jaUsado = new Map<string, Decimal>(); // estorno acumulado por item, para não passar do crédito
-  const out: Estorno[] = [];
-  for (const d of devs) {
-    if (!CFOP_DEVOLUCAO_COMPRA.test(d.cfop ?? '')) continue;
-    const it = itens.get((d.c_prod ?? '').trim());
-    if (!it) continue;
-    const base = { chave: d.chave, nItem: d.n_item, numero: d.numero, data: d.data, competencia: d.competencia, codItem: it.cod_item, descricao: d.x_prod, cfop: d.cfop ?? '', qtd: d.q_com ?? '0' };
-    const refs = refsDaNota({ refNFe: (JSON.parse(d.dados_json) as { refNFe?: string[] }).refNFe ?? [] }, d.xml_bruto);
-    const novas = refs.filter((r) => ((dataCompra.get(r) as { data: string } | undefined)?.data ?? '') >= '2027-01-01');
-    if (refs.length && novas.length === refs.length) { out.push({ ...base, valor: '0.00', situacao: 'fora', motivo: 'Devolve compra feita a partir de 2027: o bem não era do estoque de 31/12/2026', ajusteId: null }); continue; }
-    const credito = new Decimal(it.credito);
-    const usado = jaUsado.get(it.cod_item) ?? new Decimal(0);
-    const prop = new Decimal(it.qtd).gt(0) ? Decimal.min(1, new Decimal(d.q_com || 0).div(it.qtd)) : new Decimal(0);
-    const valor = Decimal.min(credito.minus(usado), credito.times(prop)).toDecimalPlaces(2, Decimal.ROUND_HALF_UP);
-    const lanc = lancados.get(\`\${d.chave}|\${d.n_item}\`);
-    const v = lanc ? new Decimal(lanc.valor) : valor;
-    jaUsado.set(it.cod_item, usado.plus(v));
-    if (v.lte(0) && !lanc) { out.push({ ...base, valor: '0.00', situacao: 'fora', motivo: 'O crédito deste item já foi todo estornado', ajusteId: null }); continue; }
-    out.push({ ...base, valor: v.toFixed(2), situacao: lanc ? 'lancado' : 'pendente', motivo: \`Estorno proporcional: \${d.q_com} de \${it.qtd} do inventário sobre o crédito do item (\${credito.toFixed(2)})\`, ajusteId: lanc?.ajuste_id ?? null });
-  }
-  const soma = (s: Estorno['situacao']): string => out.filter((e) => e.situacao === s).reduce((t, e) => t.plus(e.valor), new Decimal(0)).toFixed(2);
-  return { calculo: calculoId, estornos: out, totalPendente: soma('pendente'), totalLancado: soma('lancado') };
-}
-
-/** Lança os estornos pendentes como ajustes de CBS (valor positivo: aumenta o saldo a recolher), na competência de cada devolução. */
-export function lancarEstornos(db: DatabaseSync, calculoId: number, por: string): { lancados: number; total: string } {
-  if (!por.trim()) throw new Error('informe o responsável');
-  const c = db.prepare('SELECT apropriado_em FROM estoque_calculo WHERE id = ?').get(calculoId) as { apropriado_em: string | null } | undefined;
-  if (!c?.apropriado_em) throw new Error('o crédito deste cálculo ainda não foi apropriado: não há o que estornar');
-  const pend = estornosDoEstoque(db, calculoId).estornos.filter((e) => e.situacao === 'pendente');
-  if (!pend.length) throw new Error('não há estornos pendentes');
-  return transacao(db, () => {
-    const ins = db.prepare('INSERT INTO estoque_estorno (calculo_id, chave, n_item, cod_item, competencia, qtd, valor, ajuste_id, lancado_em, lancado_por) VALUES (?,?,?,?,?,?,?,?,?,?)');
-    let total = new Decimal(0);
-    for (const e of pend) {
-      const emp = (db.prepare('SELECT empresa_cnpj FROM estoque_calculo WHERE id = ?').get(calculoId) as { empresa_cnpj: string }).empresa_cnpj;
-      const id = adicionarAjuste(db, { empresa: emp, competencia: e.competencia, tributo: 'CBS', valor: e.valor, tipo: 'estorno_credito_estoque',
-        descricao: \`Estorno do crédito presumido do estoque: devolução NF \${e.numero ?? ''} item \${e.nItem} (\${e.codItem}) — cálculo \${calculoId}\`, fundamentacao: BASE, por });
-      ins.run(calculoId, e.chave, e.nItem, e.codItem, e.competencia, e.qtd, e.valor, id, new Date().toISOString(), por);
-      total = total.plus(e.valor);
-    }
-    return { lancados: pend.length, total: total.toFixed(2) };
-  });
-}
+`,"../../packages/nucleo/src/estoque/credito.ts":`// Motor do crédito presumido de CBS sobre o estoque de 31/12/2026 — etapa 5 de docs/DESENHO-CREDITO-ESTOQUE.md.\r
+// Base legal: LC 214/2025, arts. 381 a 383; Decreto 12.955/2026, arts. 605 a 613 (redação do Decreto 13.194/2026).\r
+// Regras VALIDADAS pelo responsável em 12/12/2026 (docs/DESENHO-CREDITO-ESTOQUE.md, seção 14).\r
+// Nenhum valor é suposto: o que não se comprova fica em "revisar".\r
+import type { DatabaseSync } from 'node:sqlite';\r
+import { Decimal } from 'decimal.js';\r
+import { obterEmpresa, type CriterioCusto, type RegimePisCofins } from '../dados/empresas.ts';\r
+import { adicionarAjuste } from '../apuracao/executar.ts';\r
+import { transacao } from '../db/banco.ts';\r
+import { dataSped } from '../sped/leitor.ts';\r
+import { DATA_INVENTARIO, TIPO_ITEM, type Inventario, type ItemInventario } from './inventario.ts';\r
+\r
+export const PERCENTUAL_NACIONAL = '0.0925'; // art. 381, § 3º, I\r
+export const PRAZO_APROPRIACAO = '2027-06'; // art. 381, § 4º, I\r
+export const PARCELAS = 12; // art. 381, § 4º, II\r
+export const REGRAS_VALIDADAS_EM = '2026-12-12';\r
+const BL = {\r
+  hipI: 'LC 214/2025, art. 381, I; Decreto 12.955/2026, art. 605, I',\r
+  hipII: 'LC 214/2025, art. 381, II; Decreto 12.955/2026, art. 605, II',\r
+  hipIII: 'LC 214/2025, art. 381, III; Decreto 12.955/2026, art. 605, III',\r
+  excl: 'LC 214/2025, art. 381, § 1º; Decreto 12.955/2026, art. 607, § 1º',\r
+  terceiros: 'Decreto 12.955/2026, art. 606, § 1º',\r
+  documento: 'Decreto 12.955/2026, art. 606, § 2º',\r
+  acabado: 'Decreto 12.955/2026, art. 609, § 2º',\r
+  valor: 'LC 214/2025, art. 381, § 3º; Decreto 12.955/2026, arts. 607, § 3º, e 609',\r
+  manual: 'decisão manual registrada (Decreto 12.955/2026, art. 606, § 3º — memória de cálculo)',\r
+};\r
+\r
+/** Classe de uma compra pelo CST de PIS/COFINS. */\r
+type Classe = 'mono_st' | 'excluido' | 'tributado' | 'duvida';\r
+\r
+/** CST do fornecedor (saída, no XML da NF-e): 04 monofásico, 05 ST, 06 alíquota zero, 07 isenta, 08 sem incidência, 09 suspensão. */\r
+function classeFornecedor(cst: string): Classe {\r
+  // CST 50 a 99 são de entrada: aparecem na nota emitida pela própria empresa (ex.: nota de entrada de importação).\r
+  if (/^[5-9]\\d$/.test(cst) && cst !== '99') return classeEntrada(cst);\r
+  if (cst === '04' || cst === '05') return 'mono_st';\r
+  if (['06', '07', '08', '09'].includes(cst)) return 'excluido';\r
+  if (['01', '02', '03'].includes(cst)) return 'tributado'; // 49 e 99 (outras operações): revisar — decisão do responsável de 12/12/2026\r
+  return 'duvida';\r
+}\r
+/** CST da própria empresa na entrada (C170 do SPED), usado só quando não há o XML: 75 ST; 71, 72, 74 isenção/suspensão/sem incidência; 73 pode ser monofásico. */\r
+function classeEntrada(cst: string): Classe {\r
+  if (cst === '75') return 'mono_st';\r
+  if (['71', '72', '74'].includes(cst)) return 'excluido';\r
+  if (/^(5[0-6]|6[0-6]|70)$/.test(cst)) return 'tributado';\r
+  return 'duvida';\r
+}\r
+\r
+export interface Compra {\r
+  chave: string | null;\r
+  nItem: number | null;\r
+  data: string; // AAAA-MM-DD\r
+  qtd: string;\r
+  cfop: string | null;\r
+  cst: string | null;\r
+  /** De onde veio o CST: 'nota' (XML do fornecedor) ou 'sped' (C170 da empresa). */\r
+  fonteCst: 'nota' | 'sped' | null;\r
+  classe: Classe;\r
+  importacao: boolean;\r
+  /** PIS + COFINS do item no XML (na importação: PIS/COFINS-Importação). */\r
+  pisCofins: string | null;\r
+  /** Alíquota da COFINS do item (pCOFINS do XML), lida só nas compras de importação: acima de 9,65% pode incluir o adicional vedado. */\r
+  pCofins?: string | null;\r
+}\r
+\r
+/** Alíquota da COFINS-Importação sem o adicional (Lei 10.865/2004, art. 8º, II). Acima dela a nota pode trazer o adicional do § 21, vedado no crédito (art. 381, § 3º, II). */\r
+export const ALIQUOTA_COFINS_IMPORTACAO = '9.65';\r
+\r
+/** pCOFINS do item no XML guardado (a coluna do item não guarda a alíquota). */\r
+function aliquotaCofins(db: DatabaseSync, chave: string | null, nItem: number | null): string | null {\r
+  if (!chave || !nItem) return null;\r
+  const x = (db.prepare("SELECT xml_bruto FROM documento WHERE chave = ?").get(chave) as { xml_bruto: string } | undefined)?.xml_bruto;\r
+  if (!x) return null;\r
+  const det = new RegExp(\`<det[^>]*nItem="\${nItem}"[^>]*>([\\\\s\\\\S]*?)</det>\`).exec(x)?.[1] ?? '';\r
+  return /<COFINS>[\\s\\S]*?<pCOFINS>([\\d.]+)<\\/pCOFINS>/.exec(det)?.[1] ?? null;\r
+}\r
+\r
+/** Compras do item: primeiro pelo C170 de entrada do SPED (código da empresa), depois pelo código do produto na NF-e. */\r
+export function comprasDoItem(db: DatabaseSync, empresa: string, codItem: string, data = DATA_INVENTARIO): Compra[] {\r
+  const xmlItem = db.prepare(\`SELECT i.cst_pis, i.cfop, i.v_pis, i.v_cofins FROM item i JOIN documento d ON d.id = i.documento_id\r
+    WHERE d.chave = ? AND i.n_item = ? AND d.situacao = 'ativo'\`);\r
+  const vistas = new Set<string>();\r
+  const out: Compra[] = [];\r
+  const docs = db.prepare(\`SELECT d.chave, d.dt_doc, d.dt_e_s, d.itens_json FROM sped_documento d JOIN sped_arquivo a ON a.id = d.arquivo_id\r
+    WHERE d.registro = 'C100' AND d.ind_oper = '0' AND (d.estabelecimento = ? OR a.cnpj = ?) AND d.cod_sit IN ('00', '01', '06', '07', '08')\`).all(empresa, empresa) as { chave: string | null; dt_doc: string | null; dt_e_s: string | null; itens_json: string }[];\r
+  for (const d of docs) {\r
+    const dt = dataSped(d.dt_e_s || d.dt_doc || '');\r
+    if (!dt || dt > data) continue;\r
+    for (const it of JSON.parse(d.itens_json) as { campos: Record<string, string> }[]) {\r
+      const c = it.campos;\r
+      if ((c.COD_ITEM ?? '').trim() !== codItem) continue;\r
+      const nItem = Number(c.NUM_ITEM) || null;\r
+      const id = \`\${d.chave ?? dt}|\${nItem}\`;\r
+      if (vistas.has(id)) continue; // a mesma nota na EFD ICMS/IPI e na EFD Contribuições, ou em retificadora\r
+      vistas.add(id);\r
+      const x = d.chave && nItem ? (xmlItem.get(d.chave, nItem) as { cst_pis: string | null; cfop: string | null; v_pis: string | null; v_cofins: string | null } | undefined) : undefined;\r
+      const cstNota = x?.cst_pis?.trim() || null;\r
+      const cstSped = c.CST_PIS?.trim() || null;\r
+      const cfop = c.CFOP?.trim() || x?.cfop || null;\r
+      out.push({\r
+        chave: d.chave, nItem, data: dt, qtd: (c.QTD ?? '0').replace(/\\./g, '').replace(',', '.') || '0', cfop,\r
+        cst: cstNota ?? cstSped, fonteCst: cstNota ? 'nota' : cstSped ? 'sped' : null,\r
+        classe: cstNota ? classeFornecedor(cstNota) : cstSped ? classeEntrada(cstSped) : 'duvida',\r
+        importacao: (cfop ?? '').startsWith('3'),\r
+        pCofins: (cfop ?? '').startsWith('3') ? aliquotaCofins(db, d.chave, nItem) : null,\r
+        pisCofins: x && (x.v_pis || x.v_cofins) ? new Decimal(x.v_pis || 0).plus(x.v_cofins || 0).toFixed(2) : null,\r
+      });\r
+    }\r
+  }\r
+  if (out.length) return out;\r
+  // Sem SPED: o código do item na NF-e de entrada (vale quando a empresa usa o mesmo código do fornecedor).\r
+  const xml = db.prepare(\`SELECT d.chave, substr(d.dh_emissao, 1, 10) data, i.n_item, i.q_com, i.cfop, i.cst_pis, i.v_pis, i.v_cofins FROM item i JOIN documento d ON d.id = i.documento_id\r
+    WHERE d.empresa_cnpj = ? AND d.papel IN ('entrada_terceiros', 'entrada_propria') AND d.situacao = 'ativo' AND i.c_prod = ? AND substr(d.dh_emissao, 1, 10) <= ?\`).all(empresa, codItem, data) as { chave: string; data: string; n_item: number; q_com: string | null; cfop: string | null; cst_pis: string | null; v_pis: string | null; v_cofins: string | null }[];\r
+  return xml.map((x) => ({\r
+    chave: x.chave, nItem: x.n_item, data: x.data, qtd: x.q_com ?? '0', cfop: x.cfop, cst: x.cst_pis, fonteCst: x.cst_pis ? 'nota' as const : null,\r
+    classe: x.cst_pis ? classeFornecedor(x.cst_pis) : 'duvida' as Classe, importacao: (x.cfop ?? '').startsWith('3'),\r
+    pCofins: (x.cfop ?? '').startsWith('3') ? aliquotaCofins(db, x.chave, x.n_item) : null,\r
+    pisCofins: x.v_pis || x.v_cofins ? new Decimal(x.v_pis || 0).plus(x.v_cofins || 0).toFixed(2) : null,\r
+  }));\r
+}\r
+\r
+/** Escolhe as compras que comprovam o estoque: PEPS = as mais recentes até cobrir a quantidade; custo médio = todas de 2026 (ou, sem elas, as mais recentes). */\r
+export function escolherCompras(compras: Compra[], qtd: string, criterio: CriterioCusto): Compra[] {\r
+  const recentes = [...compras].sort((a, b) => b.data.localeCompare(a.data));\r
+  if (criterio === 'custo_medio') {\r
+    const ano = recentes.filter((c) => c.data >= '2026-01-01');\r
+    if (ano.length) return ano;\r
+  }\r
+  const out: Compra[] = [];\r
+  let soma = new Decimal(0);\r
+  for (const c of recentes) { out.push(c); soma = soma.plus(c.qtd || 0); if (soma.gte(qtd || 0)) break; }\r
+  return out;\r
+}\r
+\r
+export interface Decisao { decisao: 'entra' | 'nao_entra'; origem: 'nacional' | 'importado' | null; valorInformado: string | null; creditoImportado: string | null; justificativa: string; por: string; em: string }\r
+\r
+export interface ItemCalculado {\r
+  linha: number; codItem: string; descricao: string | null; ncm: string | null; tipoItem: string | null; unid: string | null; qtd: string;\r
+  valor: string; origem: 'nacional' | 'importado' | null; situacao: 'entra' | 'nao_entra' | 'revisar'; hipotese: 'I' | 'II' | 'III' | null;\r
+  motivo: string; baseLegal: string; baseCredito: string; credito: string; compras: Compra[]; decisaoManual: boolean;\r
+}\r
+\r
+export interface Parametros { regime: RegimePisCofins; criterio: CriterioCusto; percentualMisto: string | null }\r
+\r
+const d2 = (v: Decimal.Value): string => new Decimal(v).toDecimalPlaces(2, Decimal.ROUND_HALF_UP).toFixed(2);\r
+\r
+/** Classifica um item do inventário e calcula o crédito. Pura: recebe as compras já levantadas. */\r
+export function classificarItem(it: ItemInventario, compras: Compra[], p: Parametros, decisao: Decisao | null): ItemCalculado {\r
+  const valor = it.vlItemIr ?? it.vlItem;\r
+  const base = { linha: it.linha, codItem: it.codItem, descricao: it.descricao, ncm: it.ncm, tipoItem: it.tipoItem, unid: it.unid, qtd: it.qtd, valor, compras, decisaoManual: false };\r
+  const origemCompras = compras.length ? (compras.every((c) => c.importacao) ? 'importado' : compras.some((c) => c.importacao) ? null : 'nacional') : null;\r
+  const origem = it.origem ?? origemCompras;\r
+  const fora = (motivo: string, baseLegal: string): ItemCalculado => ({ ...base, origem, situacao: 'nao_entra', hipotese: null, motivo, baseLegal, baseCredito: '0.00', credito: '0.00' });\r
+  const revisar = (motivo: string, baseLegal: string): ItemCalculado => ({ ...base, origem, situacao: 'revisar', hipotese: null, motivo, baseLegal, baseCredito: '0.00', credito: '0.00' });\r
+\r
+  if (decisao) {\r
+    if (decisao.decisao === 'nao_entra') return { ...fora(\`Decisão manual: \${decisao.justificativa} (\${decisao.por})\`, BL.manual), decisaoManual: true };\r
+    const orig = decisao.origem ?? origem;\r
+    const v = decisao.valorInformado ?? valor;\r
+    if (orig === 'importado') {\r
+      if (!decisao.creditoImportado) return { ...revisar('Decisão manual de incluir item importado sem o valor de PIS/COFINS-Importação pago', BL.valor), decisaoManual: true };\r
+      return { ...base, valor: v, origem: orig, situacao: 'entra', hipotese: null, motivo: \`Decisão manual: \${decisao.justificativa} (\${decisao.por})\`, baseLegal: BL.manual, baseCredito: '0.00', credito: d2(decisao.creditoImportado), decisaoManual: true };\r
+    }\r
+    return { ...base, valor: v, origem: orig ?? 'nacional', situacao: 'entra', hipotese: null, motivo: \`Decisão manual: \${decisao.justificativa} (\${decisao.por})\`, baseLegal: BL.manual, baseCredito: d2(v), credito: d2(new Decimal(v).times(PERCENTUAL_NACIONAL)), decisaoManual: true };\r
+  }\r
+\r
+  if (it.indProp === '2') return fora('Bem de terceiros em poder da empresa', BL.terceiros);\r
+  if (it.tipoItem === '07' || it.tipoItem === '08' || it.tipoItem === '09') return fora(\`\${TIPO_ITEM[it.tipoItem]}: não dá direito ao crédito\`, BL.excl);\r
+  if (it.tipoItem === '03' || it.tipoItem === '04') return revisar(\`\${TIPO_ITEM[it.tipoItem]}: informe o custo só da matéria-prima e da embalagem\`, BL.acabado);\r
+  if (new Decimal(valor).lte(0)) return fora('Item sem valor no inventário', BL.valor);\r
+  if (p.regime === 'nao_informado') return revisar('Informe o regime de PIS/Cofins da empresa em 2026 no cadastro', BL.hipI);\r
+  if (!compras.length) return revisar('Nenhuma nota de compra encontrada para o item (SPED nem XML)', BL.documento);\r
+  if (origem === null) return revisar('Compras nacionais e importadas para o mesmo item: separe a origem', BL.valor);\r
+  const classes = new Set(compras.map((c) => c.classe));\r
+  if (classes.size > 1) return revisar(\`As compras do item têm tratamentos de PIS/COFINS diferentes (CST \${[...new Set(compras.map((c) => c.cst ?? '?'))].join(', ')})\`, BL.excl);\r
+  const classe = [...classes][0] as Classe;\r
+  if (classe === 'duvida') return revisar(\`CST de PIS/COFINS da compra não permite decidir (\${[...new Set(compras.map((c) => c.cst ?? 'não informado'))].join(', ')})\`, BL.excl);\r
+  if (classe === 'excluido') return fora(\`Compra com alíquota zero, isenção, suspensão ou sem incidência de PIS/COFINS (CST \${compras[0]?.cst})\`, BL.excl);\r
+\r
+  let hipotese: 'I' | 'II' | 'III';\r
+  let fracao = new Decimal(1);\r
+  if (classe === 'mono_st') hipotese = 'II';\r
+  else if (p.regime === 'cumulativo') hipotese = 'I';\r
+  else if (p.regime === 'nao_cumulativo') return fora('Compra tributada no regime não cumulativo: já deu crédito de PIS/COFINS', BL.hipI);\r
+  else {\r
+    if (p.percentualMisto === null) return revisar('Regime misto: informe o percentual de 2026 sem crédito (rateio)', BL.hipIII);\r
+    hipotese = 'III';\r
+    fracao = new Decimal(p.percentualMisto).div(100);\r
+  }\r
+  const baseLegal = hipotese === 'I' ? BL.hipI : hipotese === 'II' ? BL.hipII : BL.hipIII;\r
+  const motHip = hipotese === 'II' ? \`Compra monofásica ou com substituição tributária (CST \${compras[0]?.cst}); conferir se o produto está nas leis do art. 381, II\`\r
+    : hipotese === 'I' ? 'Empresa no regime cumulativo em 2026: compra sem crédito de PIS/COFINS'\r
+    : \`Regime misto: parcela de \${p.percentualMisto}% sem crédito em 2026\`;\r
+  if (origem === 'importado') {\r
+    const pago = compras.reduce((t, c) => t.plus(c.pisCofins ?? 0), new Decimal(0));\r
+    const qtdCompras = compras.reduce((t, c) => t.plus(c.qtd || 0), new Decimal(0));\r
+    if (pago.lte(0) || qtdCompras.lte(0)) return revisar('Item importado sem o PIS/COFINS-Importação pago na nota de importação', BL.valor);\r
+    // Decisão do responsável (12/12/2026): alíquota da COFINS acima de 9,65% pode incluir o adicional vedado → revisar.\r
+    const semAliq = compras.filter((c) => !c.pCofins);\r
+    if (semAliq.length) return revisar('Item importado: alíquota da COFINS-Importação não encontrada na nota; confira se há o adicional (vedado)', BL.valor);\r
+    const acima = compras.filter((c) => new Decimal(c.pCofins as string).gt(ALIQUOTA_COFINS_IMPORTACAO));\r
+    if (acima.length) return revisar(\`Item importado com COFINS de \${acima[0]?.pCofins}% (acima de \${ALIQUOTA_COFINS_IMPORTACAO}%): pode incluir o adicional vedado; informe o valor sem o adicional\`, BL.valor);\r
+    const prop = Decimal.min(1, new Decimal(it.qtd || 0).div(qtdCompras));\r
+    const cred = pago.times(prop).times(fracao);\r
+    return { ...base, origem, situacao: 'entra', hipotese, motivo: \`\${motHip}. Importado: PIS/COFINS-Importação pagos (COFINS sem adicional), proporcionais à quantidade em estoque\`, baseLegal: \`\${baseLegal}; \${BL.valor}\`, baseCredito: '0.00', credito: d2(cred) };\r
+  }\r
+  const bc = new Decimal(valor).times(fracao);\r
+  return { ...base, origem, situacao: 'entra', hipotese, motivo: motHip, baseLegal: \`\${baseLegal}; \${BL.valor}\`, baseCredito: d2(bc), credito: d2(bc.times(PERCENTUAL_NACIONAL)) };\r
+}\r
+\r
+export interface ResultadoCalculo {\r
+  calculoId: number; empresa: string; regime: RegimePisCofins; criterio: CriterioCusto; totalInventario: string;\r
+  baseNacional: string; creditoNacional: string; creditoImportado: string; creditoTotal: string;\r
+  itens: { entra: number; revisar: number; naoEntra: number }; avisos: string[]; validadoEm: string;\r
+}\r
+\r
+/** Calcula e grava o crédito de uma empresa a partir do inventário. */\r
+export function calcularCreditoEstoque(db: DatabaseSync, empresa: string, inv: Inventario, op: { por: string; percentualMisto?: string | null; fontePercentual?: string | null }): ResultadoCalculo {\r
+  if (!op.por.trim()) throw new Error('informe o responsável pelo cálculo');\r
+  const emp = obterEmpresa(db, empresa);\r
+  if (!emp) throw new Error(\`empresa \${empresa} não cadastrada\`);\r
+  const pct = op.percentualMisto?.toString().trim().replace(',', '.') || null;\r
+  if (pct !== null && (!/^\\d+(\\.\\d+)?$/.test(pct) || Number(pct) > 100)) throw new Error('percentual do regime misto deve ser um número de 0 a 100');\r
+  if (emp.regimePisCofins2026 === 'misto' && pct !== null && !op.fontePercentual?.trim()) throw new Error('informe a fonte do percentual do regime misto (ex.: EFD Contribuições de 2026, rateio)');\r
+  const avisos = [...inv.avisos];\r
+  if (emp.criterioCusto === 'nao_informado') avisos.push('Critério de custo não informado no cadastro: as notas foram escolhidas como PEPS (compras mais recentes)');\r
+  if (emp.regimePisCofins2026 === 'nao_informado') avisos.push('Regime de PIS/Cofins de 2026 não informado no cadastro: os itens ficaram em revisar');\r
+  const criterio: CriterioCusto = emp.criterioCusto === 'nao_informado' ? 'peps' : emp.criterioCusto;\r
+  const decisoes = new Map((db.prepare('SELECT * FROM estoque_decisao WHERE empresa_cnpj = ? AND data_inv = ?').all(emp.cnpj, inv.dtInv) as { cod_item: string; decisao: 'entra' | 'nao_entra'; origem: 'nacional' | 'importado' | null; valor_informado: string | null; credito_importado: string | null; justificativa: string; por: string; em: string }[])\r
+    .map((d) => [d.cod_item, { decisao: d.decisao, origem: d.origem, valorInformado: d.valor_informado, creditoImportado: d.credito_importado, justificativa: d.justificativa, por: d.por, em: d.em } satisfies Decisao]));\r
+  const p: Parametros = { regime: emp.regimePisCofins2026, criterio, percentualMisto: emp.regimePisCofins2026 === 'misto' ? pct : null };\r
+  const itens = inv.itens.map((it) => classificarItem(it, escolherCompras(comprasDoItem(db, emp.cnpj, it.codItem, inv.dtInv), it.qtd, criterio), p, decisoes.get(it.codItem) ?? null));\r
+  const soma = (f: (i: ItemCalculado) => boolean, campo: 'baseCredito' | 'credito'): Decimal => itens.filter((i) => i.situacao === 'entra' && f(i)).reduce((t, i) => t.plus(i[campo]), new Decimal(0));\r
+  const baseNac = soma((i) => i.origem !== 'importado', 'baseCredito');\r
+  const credNac = soma((i) => i.origem !== 'importado', 'credito');\r
+  const credImp = soma((i) => i.origem === 'importado', 'credito');\r
+  const total = credNac.plus(credImp);\r
+  const conta = { entra: itens.filter((i) => i.situacao === 'entra').length, revisar: itens.filter((i) => i.situacao === 'revisar').length, naoEntra: itens.filter((i) => i.situacao === 'nao_entra').length };\r
+  const id = transacao(db, () => {\r
+    const r = db.prepare(\`INSERT INTO estoque_calculo (empresa_cnpj, data_inv, fonte, arquivo_nome, sped_arquivo_id, regime_pis_cofins, criterio_custo, percentual_misto, fonte_percentual, total_inventario,\r
+        base_nacional, credito_nacional, credito_importado, credito_total, itens_entra, itens_revisar, itens_nao_entra, avisos_json, calculado_em, calculado_por) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)\`)\r
+      .run(emp.cnpj, inv.dtInv, inv.fonte, inv.nomeArquivo, inv.arquivoId, emp.regimePisCofins2026, emp.criterioCusto, p.percentualMisto, op.fontePercentual?.trim() || null, d2(inv.vlInv),\r
+        d2(baseNac), d2(credNac), d2(credImp), d2(total), conta.entra, conta.revisar, conta.naoEntra, JSON.stringify(avisos), new Date().toISOString(), op.por.trim());\r
+    const cid = Number(r.lastInsertRowid);\r
+    const ins = db.prepare(\`INSERT INTO estoque_item (calculo_id, linha, cod_item, descricao, ncm, tipo_item, unid, qtd, valor, origem, situacao, hipotese, motivo, base_legal, base_credito, credito, compras_json, decisao_manual)\r
+      VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)\`);\r
+    for (const i of itens) ins.run(cid, i.linha, i.codItem, i.descricao, i.ncm, i.tipoItem, i.unid, i.qtd, i.valor, i.origem, i.situacao, i.hipotese, i.motivo, i.baseLegal, i.baseCredito, i.credito, JSON.stringify(i.compras), i.decisaoManual ? 1 : 0);\r
+    return cid;\r
+  });\r
+  return { calculoId: id, empresa: emp.cnpj, regime: emp.regimePisCofins2026, criterio: emp.criterioCusto, totalInventario: d2(inv.vlInv), baseNacional: d2(baseNac), creditoNacional: d2(credNac), creditoImportado: d2(credImp), creditoTotal: d2(total), itens: conta, avisos, validadoEm: REGRAS_VALIDADAS_EM };\r
+}\r
+\r
+/** Registra a decisão manual de um item (vale nos próximos cálculos da mesma empresa e data). */\r
+export function decidirItem(db: DatabaseSync, d: { empresa: string; dataInv?: string; codItem: string; decisao: 'entra' | 'nao_entra'; origem?: 'nacional' | 'importado' | null; valorInformado?: string | null; creditoImportado?: string | null; justificativa: string; por: string }): void {\r
+  if (!d.justificativa.trim() || !d.por.trim()) throw new Error('toda decisão manual precisa de justificativa e responsável');\r
+  if (!['entra', 'nao_entra'].includes(d.decisao)) throw new Error('decisão deve ser "entra" ou "nao_entra"');\r
+  for (const [k, v] of [['valor informado', d.valorInformado], ['crédito de importação', d.creditoImportado]] as const) {\r
+    if (v != null && v !== '' && !/^\\d+(\\.\\d{1,2})?$/.test(String(v))) throw new Error(\`\${k} deve ser decimal com até 2 casas (ex.: 1500.00)\`);\r
+  }\r
+  if (d.decisao === 'entra' && d.origem === 'importado' && !d.creditoImportado) throw new Error('item importado: informe o PIS/COFINS-Importação pago que cabe ao estoque');\r
+  db.prepare(\`INSERT INTO estoque_decisao (empresa_cnpj, data_inv, cod_item, decisao, origem, valor_informado, credito_importado, justificativa, por, em) VALUES (?,?,?,?,?,?,?,?,?,?)\r
+    ON CONFLICT (empresa_cnpj, data_inv, cod_item) DO UPDATE SET decisao = excluded.decisao, origem = excluded.origem, valor_informado = excluded.valor_informado,\r
+      credito_importado = excluded.credito_importado, justificativa = excluded.justificativa, por = excluded.por, em = excluded.em\`)\r
+    .run(d.empresa, d.dataInv ?? DATA_INVENTARIO, d.codItem, d.decisao, d.origem ?? null, d.valorInformado || null, d.creditoImportado || null, d.justificativa.trim(), d.por.trim(), new Date().toISOString());\r
+}\r
+\r
+export function removerDecisao(db: DatabaseSync, empresa: string, codItem: string, dataInv = DATA_INVENTARIO): void {\r
+  db.prepare('DELETE FROM estoque_decisao WHERE empresa_cnpj = ? AND data_inv = ? AND cod_item = ?').run(empresa, dataInv, codItem);\r
+}\r
+\r
+const somarMes = (comp: string, n: number): string => { const [a, m] = comp.split('-').map(Number) as [number, number]; const t = a * 12 + (m - 1) + n; return \`\${Math.floor(t / 12)}-\${String((t % 12) + 1).padStart(2, '0')}\`; };\r
+\r
+/** Parcelas mensais iguais a partir do mês seguinte ao da apropriação; a última absorve o arredondamento (art. 381, § 4º, II). */\r
+export function parcelas(total: string, apropriacao: string): { competencia: string; valor: string }[] {\r
+  const t = new Decimal(total);\r
+  const p = t.div(PARCELAS).toDecimalPlaces(2, Decimal.ROUND_DOWN);\r
+  return Array.from({ length: PARCELAS }, (_, i) => ({ competencia: somarMes(apropriacao, i + 1), valor: (i === PARCELAS - 1 ? t.minus(p.times(PARCELAS - 1)) : p).toFixed(2) }));\r
+}\r
+\r
+/** Apropria o crédito de um cálculo: lança as 12 parcelas como ajustes de crédito de CBS (valor negativo reduz o saldo). */\r
+export function apropriarCredito(db: DatabaseSync, calculoId: number, competencia: string, por: string): { ajustes: number[]; parcelas: { competencia: string; valor: string }[] } {\r
+  if (!/^\\d{4}-(0[1-9]|1[0-2])$/.test(competencia)) throw new Error('competência da apropriação inválida (use AAAA-MM)');\r
+  if (competencia < '2027-01' || competencia > PRAZO_APROPRIACAO) throw new Error('o crédito deve ser apropriado de janeiro a junho de 2027 (LC 214/2025, art. 381, § 4º, I)');\r
+  const c = db.prepare('SELECT * FROM estoque_calculo WHERE id = ?').get(calculoId) as { empresa_cnpj: string; credito_total: string; itens_revisar: number; apropriado_em: string | null } | undefined;\r
+  if (!c) throw new Error(\`cálculo \${calculoId} não encontrado\`);\r
+  if (c.apropriado_em) throw new Error(\`este cálculo já foi apropriado em \${c.apropriado_em}\`);\r
+  const outro = db.prepare('SELECT id FROM estoque_calculo WHERE empresa_cnpj = ? AND apropriado_em IS NOT NULL').get(c.empresa_cnpj) as { id: number } | undefined;\r
+  if (outro) throw new Error(\`a empresa já tem o crédito apropriado pelo cálculo \${outro.id}: revogue as parcelas dele antes\`);\r
+  if (c.itens_revisar > 0) throw new Error(\`há \${c.itens_revisar} item(ns) em revisar: decida cada um e calcule de novo antes de apropriar\`);\r
+  if (new Decimal(c.credito_total).lte(0)) throw new Error('não há crédito a apropriar');\r
+  const lista = parcelas(c.credito_total, competencia);\r
+  return transacao(db, () => {\r
+    const ajustes = lista.map((p, i) => adicionarAjuste(db, {\r
+      empresa: c.empresa_cnpj, competencia: p.competencia, tributo: 'CBS', valor: \`-\${p.valor}\`, tipo: 'credito_presumido_estoque',\r
+      descricao: \`Crédito presumido sobre o estoque de 31/12/2026 — parcela \${i + 1}/\${PARCELAS} (cálculo \${calculoId}, apropriado em \${competencia})\`,\r
+      fundamentacao: 'LC 214/2025, art. 381, § 4º, II e III; Decreto 12.955/2026, art. 607, § 4º', por,\r
+    }));\r
+    db.prepare('UPDATE estoque_calculo SET apropriado_em = ?, apropriado_registro = ?, apropriado_por = ? WHERE id = ?').run(competencia, new Date().toISOString(), por, calculoId);\r
+    return { ajustes, parcelas: lista };\r
+  });\r
+}\r
+`,"../../packages/nucleo/src/estoque/estorno.ts":`// Estorno do crédito presumido de CBS sobre o estoque pelas devoluções de compra feitas a partir de 01/01/2027\r
+// (Decreto 12.955/2026, art. 611). Regra validada em 12/12/2026: proporção da quantidade devolvida sobre a quantidade do inventário,\r
+// limitada ao crédito do item. Devolução que cita nota de compra de 2027 em diante não é do estoque de abertura e fica de fora.\r
+import type { DatabaseSync } from 'node:sqlite';\r
+import { Decimal } from 'decimal.js';\r
+import { adicionarAjuste } from '../apuracao/executar.ts';\r
+import { refsDaNota } from '../apuracao/devolucoes.ts';\r
+import { transacao } from '../db/banco.ts';\r
+\r
+/** CFOP de devolução de compra (para comercialização, industrialização, com ST, combustíveis): 5/6/7 + 201, 202, 208-210, 410-413, 660-662. */\r
+export const CFOP_DEVOLUCAO_COMPRA = /^[567](20[12]|20[89]|210|41[0-3]|66[0-2])$/;\r
+const BASE = 'Decreto 12.955/2026, art. 611';\r
+\r
+export interface Estorno {\r
+  chave: string; nItem: number; numero: string | null; data: string; competencia: string; codItem: string; descricao: string | null; cfop: string;\r
+  qtd: string; valor: string; situacao: 'pendente' | 'lancado' | 'fora';\r
+  motivo: string; ajusteId: number | null;\r
+}\r
+\r
+/** Devoluções de compra da empresa desde 01/01/2027 que atingem itens que entraram no crédito apropriado. */\r
+export function estornosDoEstoque(db: DatabaseSync, calculoId: number): { calculo: number; estornos: Estorno[]; totalPendente: string; totalLancado: string } {\r
+  const c = db.prepare('SELECT empresa_cnpj, apropriado_em FROM estoque_calculo WHERE id = ?').get(calculoId) as { empresa_cnpj: string; apropriado_em: string | null } | undefined;\r
+  if (!c) throw new Error(\`cálculo \${calculoId} não encontrado\`);\r
+  const itens = new Map((db.prepare("SELECT cod_item, qtd, credito FROM estoque_item WHERE calculo_id = ? AND situacao = 'entra' AND CAST(credito AS REAL) > 0").all(calculoId) as { cod_item: string; qtd: string; credito: string }[]).map((i) => [i.cod_item, i]));\r
+  if (!itens.size) return { calculo: calculoId, estornos: [], totalPendente: '0.00', totalLancado: '0.00' };\r
+  const lancados = new Map((db.prepare('SELECT chave, n_item, valor, ajuste_id FROM estoque_estorno').all() as { chave: string; n_item: number; valor: string; ajuste_id: number }[]).map((e) => [\`\${e.chave}|\${e.n_item}\`, e]));\r
+  const devs = db.prepare(\`SELECT d.chave, d.numero, substr(d.dh_emissao, 1, 10) data, d.competencia, d.dados_json, d.xml_bruto, i.n_item, i.c_prod, i.x_prod, i.cfop, i.q_com\r
+    FROM item i JOIN documento d ON d.id = i.documento_id\r
+    WHERE d.empresa_cnpj = ? AND d.papel = 'saida' AND d.situacao = 'ativo' AND substr(d.dh_emissao, 1, 10) >= '2027-01-01'\r
+    ORDER BY d.dh_emissao, i.n_item\`).all(c.empresa_cnpj) as { chave: string; numero: string | null; data: string; competencia: string; dados_json: string; xml_bruto: string | null; n_item: number; c_prod: string | null; x_prod: string | null; cfop: string | null; q_com: string | null }[];\r
+  const dataCompra = db.prepare('SELECT substr(dh_emissao, 1, 10) data FROM documento WHERE chave = ?');\r
+  const jaUsado = new Map<string, Decimal>(); // estorno acumulado por item, para não passar do crédito\r
+  const out: Estorno[] = [];\r
+  for (const d of devs) {\r
+    if (!CFOP_DEVOLUCAO_COMPRA.test(d.cfop ?? '')) continue;\r
+    const it = itens.get((d.c_prod ?? '').trim());\r
+    if (!it) continue;\r
+    const base = { chave: d.chave, nItem: d.n_item, numero: d.numero, data: d.data, competencia: d.competencia, codItem: it.cod_item, descricao: d.x_prod, cfop: d.cfop ?? '', qtd: d.q_com ?? '0' };\r
+    const refs = refsDaNota({ refNFe: (JSON.parse(d.dados_json) as { refNFe?: string[] }).refNFe ?? [] }, d.xml_bruto);\r
+    const novas = refs.filter((r) => ((dataCompra.get(r) as { data: string } | undefined)?.data ?? '') >= '2027-01-01');\r
+    if (refs.length && novas.length === refs.length) { out.push({ ...base, valor: '0.00', situacao: 'fora', motivo: 'Devolve compra feita a partir de 2027: o bem não era do estoque de 31/12/2026', ajusteId: null }); continue; }\r
+    const credito = new Decimal(it.credito);\r
+    const usado = jaUsado.get(it.cod_item) ?? new Decimal(0);\r
+    const prop = new Decimal(it.qtd).gt(0) ? Decimal.min(1, new Decimal(d.q_com || 0).div(it.qtd)) : new Decimal(0);\r
+    const valor = Decimal.min(credito.minus(usado), credito.times(prop)).toDecimalPlaces(2, Decimal.ROUND_HALF_UP);\r
+    const lanc = lancados.get(\`\${d.chave}|\${d.n_item}\`);\r
+    const v = lanc ? new Decimal(lanc.valor) : valor;\r
+    jaUsado.set(it.cod_item, usado.plus(v));\r
+    if (v.lte(0) && !lanc) { out.push({ ...base, valor: '0.00', situacao: 'fora', motivo: 'O crédito deste item já foi todo estornado', ajusteId: null }); continue; }\r
+    out.push({ ...base, valor: v.toFixed(2), situacao: lanc ? 'lancado' : 'pendente', motivo: \`Estorno proporcional: \${d.q_com} de \${it.qtd} do inventário sobre o crédito do item (\${credito.toFixed(2)})\`, ajusteId: lanc?.ajuste_id ?? null });\r
+  }\r
+  const soma = (s: Estorno['situacao']): string => out.filter((e) => e.situacao === s).reduce((t, e) => t.plus(e.valor), new Decimal(0)).toFixed(2);\r
+  return { calculo: calculoId, estornos: out, totalPendente: soma('pendente'), totalLancado: soma('lancado') };\r
+}\r
+\r
+/** Lança os estornos pendentes como ajustes de CBS (valor positivo: aumenta o saldo a recolher), na competência de cada devolução. */\r
+export function lancarEstornos(db: DatabaseSync, calculoId: number, por: string): { lancados: number; total: string } {\r
+  if (!por.trim()) throw new Error('informe o responsável');\r
+  const c = db.prepare('SELECT apropriado_em FROM estoque_calculo WHERE id = ?').get(calculoId) as { apropriado_em: string | null } | undefined;\r
+  if (!c?.apropriado_em) throw new Error('o crédito deste cálculo ainda não foi apropriado: não há o que estornar');\r
+  const pend = estornosDoEstoque(db, calculoId).estornos.filter((e) => e.situacao === 'pendente');\r
+  if (!pend.length) throw new Error('não há estornos pendentes');\r
+  return transacao(db, () => {\r
+    const ins = db.prepare('INSERT INTO estoque_estorno (calculo_id, chave, n_item, cod_item, competencia, qtd, valor, ajuste_id, lancado_em, lancado_por) VALUES (?,?,?,?,?,?,?,?,?,?)');\r
+    let total = new Decimal(0);\r
+    for (const e of pend) {\r
+      const emp = (db.prepare('SELECT empresa_cnpj FROM estoque_calculo WHERE id = ?').get(calculoId) as { empresa_cnpj: string }).empresa_cnpj;\r
+      const id = adicionarAjuste(db, { empresa: emp, competencia: e.competencia, tributo: 'CBS', valor: e.valor, tipo: 'estorno_credito_estoque',\r
+        descricao: \`Estorno do crédito presumido do estoque: devolução NF \${e.numero ?? ''} item \${e.nItem} (\${e.codItem}) — cálculo \${calculoId}\`, fundamentacao: BASE, por });\r
+      ins.run(calculoId, e.chave, e.nItem, e.codItem, e.competencia, e.qtd, e.valor, id, new Date().toISOString(), por);\r
+      total = total.plus(e.valor);\r
+    }\r
+    return { lancados: pend.length, total: total.toFixed(2) };\r
+  });\r
+}\r
 `,"../../packages/nucleo/src/estoque/inventario.ts":`// Inventário de 31/12/2026 para o crédito presumido de CBS sobre o estoque — etapa 2 de docs/DESENHO-CREDITO-ESTOQUE.md.
 // Base legal: LC 214/2025, art. 381; Decreto 12.955/2026, arts. 606, 608, 609 e 610.
 //  - o inventário é o de 31/12/2026 (art. 608, § 1º: 1º/01/2027 não serve);
@@ -6885,75 +6909,75 @@ export async function inventarioDaPlanilha(bytes: Uint8Array, nome: string, data
   const soma = itens.reduce((t, i) => t + Number(i.vlItem), 0);
   return { fonte: 'planilha', arquivoId: null, nomeArquivo: nome, cnpj: null, dtInv: data, motInv: null, vlInv: soma.toFixed(2), itens, avisos };
 }
-`,"../../packages/nucleo/src/estoque/memoria.ts":`// Memória de cálculo do crédito presumido de CBS sobre o estoque, item a item (Decreto 12.955/2026, art. 606, § 3º,
-// redação do Decreto 13.194/2026). Uma aba de resumo, uma com os itens e uma com as notas de compra que comprovam cada item.
-import type { DatabaseSync } from 'node:sqlite';
-import ExcelJS from 'exceljs';
-import { TIPO_ITEM } from './inventario.ts';
-import type { Compra } from './credito.ts';
-
-const SIT: Record<string, string> = { entra: 'Entra', nao_entra: 'Não entra', revisar: 'Revisar' };
-const REG: Record<string, string> = { nao_informado: 'Não informado', cumulativo: 'Cumulativo', nao_cumulativo: 'Não cumulativo', misto: 'Misto' };
-const CRIT: Record<string, string> = { nao_informado: 'Não informado (PEPS)', custo_medio: 'Custo médio', peps: 'PEPS' };
-
-export async function memoriaDeCalculo(db: DatabaseSync, calculoId: number): Promise<{ nome: string; bytes: Uint8Array }> {
-  const c = db.prepare('SELECT c.*, e.razao_social FROM estoque_calculo c LEFT JOIN empresa e ON e.cnpj = c.empresa_cnpj WHERE c.id = ?').get(calculoId) as Record<string, string | number | null> | undefined;
-  if (!c) throw new Error(\`cálculo \${calculoId} não encontrado\`);
-  const itens = db.prepare('SELECT * FROM estoque_item WHERE calculo_id = ? ORDER BY linha').all(calculoId) as Record<string, string | number | null>[];
-  const n = (v: unknown): number => Number(v ?? 0);
-  const livro = new ExcelJS.Workbook();
-  const moeda = '#,##0.00';
-
-  const r = livro.addWorksheet('Resumo');
-  r.columns = [{ width: 46 }, { width: 60 }];
-  const linhas: [string, string | number][] = [
-    ['Crédito presumido de CBS sobre o estoque', 'LC 214/2025, arts. 381 a 383; Decreto 12.955/2026, arts. 605 a 613'],
-    ['Situação', 'REGRA PROVISÓRIA — conferir antes de usar o crédito'],
-    ['Empresa', \`\${c.razao_social ?? ''} — \${c.empresa_cnpj}\`],
-    ['Data do inventário', String(c.data_inv).split('-').reverse().join('/')],
-    ['Fonte do inventário', c.fonte === 'sped' ? \`SPED (Bloco H) — \${c.arquivo_nome ?? ''}\` : \`Planilha — \${c.arquivo_nome ?? ''}\`],
-    ['Regime de PIS/Cofins em 2026', REG[String(c.regime_pis_cofins)] ?? String(c.regime_pis_cofins)],
-    ['Critério de custo (IRPJ)', CRIT[String(c.criterio_custo)] ?? String(c.criterio_custo)],
-    ...(c.percentual_misto ? [['Percentual sem crédito em 2026 (misto)', \`\${c.percentual_misto}% — fonte: \${c.fonte_percentual ?? ''}\`] as [string, string]] : []),
-    ['Valor total do inventário', n(c.total_inventario)],
-    ['Base dos itens nacionais', n(c.base_nacional)],
-    ['Crédito dos itens nacionais (9,25%)', n(c.credito_nacional)],
-    ['Crédito dos itens importados (PIS/COFINS-Importação)', n(c.credito_importado)],
-    ['Crédito total', n(c.credito_total)],
-    ['Itens: entram / revisar / não entram', \`\${c.itens_entra} / \${c.itens_revisar} / \${c.itens_nao_entra}\`],
-    ['Apropriação', c.apropriado_em ? \`\${c.apropriado_em} — 12 parcelas a partir do mês seguinte (por \${c.apropriado_por})\` : 'não apropriado'],
-    ['Calculado em / por', \`\${String(c.calculado_em).slice(0, 19).replace('T', ' ')} — \${c.calculado_por}\`],
-  ];
-  for (const [k, v] of linhas) { const row = r.addRow([k, v]); if (typeof v === 'number') row.getCell(2).numFmt = moeda; }
-  r.getRow(1).font = { bold: true };
-  for (const a of JSON.parse(String(c.avisos_json ?? '[]')) as string[]) r.addRow(['Aviso', a]);
-
-  const it = livro.addWorksheet('Itens');
-  it.columns = [
-    { header: 'Linha', width: 8 }, { header: 'Código', width: 14 }, { header: 'Descrição', width: 36 }, { header: 'NCM', width: 11 }, { header: 'Tipo do item', width: 22 },
-    { header: 'Unid.', width: 7 }, { header: 'Quantidade', width: 12 }, { header: 'Valor (IRPJ)', width: 14 }, { header: 'Origem', width: 11 }, { header: 'Situação', width: 11 },
-    { header: 'Hipótese', width: 9 }, { header: 'Base do crédito', width: 14 }, { header: 'Crédito', width: 13 }, { header: 'Decisão manual', width: 9 }, { header: 'Motivo', width: 60 }, { header: 'Base legal', width: 50 },
-  ];
-  it.getRow(1).font = { bold: true };
-  for (const i of itens) {
-    const row = it.addRow([i.linha, i.cod_item, i.descricao, i.ncm, i.tipo_item ? \`\${i.tipo_item} \${TIPO_ITEM[String(i.tipo_item)] ?? ''}\` : '', i.unid, n(i.qtd), n(i.valor), i.origem ?? '', SIT[String(i.situacao)],
-      i.hipotese ?? '', n(i.base_credito), n(i.credito), i.decisao_manual ? 'sim' : '', i.motivo, i.base_legal]);
-    for (const k of [8, 12, 13]) row.getCell(k).numFmt = moeda;
-  }
-  it.autoFilter = { from: 'A1', to: 'P1' };
-  it.views = [{ state: 'frozen', ySplit: 1 }];
-
-  const cp = livro.addWorksheet('Notas de compra');
-  cp.columns = [{ header: 'Código do item', width: 14 }, { header: 'Chave da NF-e', width: 47 }, { header: 'Item', width: 6 }, { header: 'Data', width: 11 }, { header: 'Quantidade', width: 12 },
-    { header: 'CFOP', width: 7 }, { header: 'CST PIS', width: 8 }, { header: 'CST de onde', width: 12 }, { header: 'PIS+COFINS (importação)', width: 14 }];
-  cp.getRow(1).font = { bold: true };
-  for (const i of itens) {
-    for (const x of JSON.parse(String(i.compras_json)) as Compra[]) {
-      cp.addRow([i.cod_item, x.chave ?? '', x.nItem ?? '', x.data, n(x.qtd), x.cfop ?? '', x.cst ?? '', x.fonteCst === 'nota' ? 'XML fornecedor' : x.fonteCst === 'sped' ? 'SPED (entrada)' : '', x.pisCofins ? n(x.pisCofins) : '']);
-    }
-  }
-  return { nome: \`Credito-estoque-\${c.empresa_cnpj}-calculo-\${calculoId}.xlsx\`, bytes: new Uint8Array(await livro.xlsx.writeBuffer()) };
-}
+`,"../../packages/nucleo/src/estoque/memoria.ts":`// Memória de cálculo do crédito presumido de CBS sobre o estoque, item a item (Decreto 12.955/2026, art. 606, § 3º,\r
+// redação do Decreto 13.194/2026). Uma aba de resumo, uma com os itens e uma com as notas de compra que comprovam cada item.\r
+import type { DatabaseSync } from 'node:sqlite';\r
+import ExcelJS from 'exceljs';\r
+import { TIPO_ITEM } from './inventario.ts';\r
+import type { Compra } from './credito.ts';\r
+\r
+const SIT: Record<string, string> = { entra: 'Entra', nao_entra: 'Não entra', revisar: 'Revisar' };\r
+const REG: Record<string, string> = { nao_informado: 'Não informado', cumulativo: 'Cumulativo', nao_cumulativo: 'Não cumulativo', misto: 'Misto' };\r
+const CRIT: Record<string, string> = { nao_informado: 'Não informado (PEPS)', custo_medio: 'Custo médio', peps: 'PEPS' };\r
+\r
+export async function memoriaDeCalculo(db: DatabaseSync, calculoId: number): Promise<{ nome: string; bytes: Uint8Array }> {\r
+  const c = db.prepare('SELECT c.*, e.razao_social FROM estoque_calculo c LEFT JOIN empresa e ON e.cnpj = c.empresa_cnpj WHERE c.id = ?').get(calculoId) as Record<string, string | number | null> | undefined;\r
+  if (!c) throw new Error(\`cálculo \${calculoId} não encontrado\`);\r
+  const itens = db.prepare('SELECT * FROM estoque_item WHERE calculo_id = ? ORDER BY linha').all(calculoId) as Record<string, string | number | null>[];\r
+  const n = (v: unknown): number => Number(v ?? 0);\r
+  const livro = new ExcelJS.Workbook();\r
+  const moeda = '#,##0.00';\r
+\r
+  const r = livro.addWorksheet('Resumo');\r
+  r.columns = [{ width: 46 }, { width: 60 }];\r
+  const linhas: [string, string | number][] = [\r
+    ['Crédito presumido de CBS sobre o estoque', 'LC 214/2025, arts. 381 a 383; Decreto 12.955/2026, arts. 605 a 613'],\r
+    ['Regras', 'Validadas pelo responsável em 12/12/2026 — conferir os itens antes de apropriar'],\r
+    ['Empresa', \`\${c.razao_social ?? ''} — \${c.empresa_cnpj}\`],\r
+    ['Data do inventário', String(c.data_inv).split('-').reverse().join('/')],\r
+    ['Fonte do inventário', c.fonte === 'sped' ? \`SPED (Bloco H) — \${c.arquivo_nome ?? ''}\` : \`Planilha — \${c.arquivo_nome ?? ''}\`],\r
+    ['Regime de PIS/Cofins em 2026', REG[String(c.regime_pis_cofins)] ?? String(c.regime_pis_cofins)],\r
+    ['Critério de custo (IRPJ)', CRIT[String(c.criterio_custo)] ?? String(c.criterio_custo)],\r
+    ...(c.percentual_misto ? [['Percentual sem crédito em 2026 (misto)', \`\${c.percentual_misto}% — fonte: \${c.fonte_percentual ?? ''}\`] as [string, string]] : []),\r
+    ['Valor total do inventário', n(c.total_inventario)],\r
+    ['Base dos itens nacionais', n(c.base_nacional)],\r
+    ['Crédito dos itens nacionais (9,25%)', n(c.credito_nacional)],\r
+    ['Crédito dos itens importados (PIS/COFINS-Importação)', n(c.credito_importado)],\r
+    ['Crédito total', n(c.credito_total)],\r
+    ['Itens: entram / revisar / não entram', \`\${c.itens_entra} / \${c.itens_revisar} / \${c.itens_nao_entra}\`],\r
+    ['Apropriação', c.apropriado_em ? \`\${c.apropriado_em} — 12 parcelas a partir do mês seguinte (por \${c.apropriado_por})\` : 'não apropriado'],\r
+    ['Calculado em / por', \`\${String(c.calculado_em).slice(0, 19).replace('T', ' ')} — \${c.calculado_por}\`],\r
+  ];\r
+  for (const [k, v] of linhas) { const row = r.addRow([k, v]); if (typeof v === 'number') row.getCell(2).numFmt = moeda; }\r
+  r.getRow(1).font = { bold: true };\r
+  for (const a of JSON.parse(String(c.avisos_json ?? '[]')) as string[]) r.addRow(['Aviso', a]);\r
+\r
+  const it = livro.addWorksheet('Itens');\r
+  it.columns = [\r
+    { header: 'Linha', width: 8 }, { header: 'Código', width: 14 }, { header: 'Descrição', width: 36 }, { header: 'NCM', width: 11 }, { header: 'Tipo do item', width: 22 },\r
+    { header: 'Unid.', width: 7 }, { header: 'Quantidade', width: 12 }, { header: 'Valor (IRPJ)', width: 14 }, { header: 'Origem', width: 11 }, { header: 'Situação', width: 11 },\r
+    { header: 'Hipótese', width: 9 }, { header: 'Base do crédito', width: 14 }, { header: 'Crédito', width: 13 }, { header: 'Decisão manual', width: 9 }, { header: 'Motivo', width: 60 }, { header: 'Base legal', width: 50 },\r
+  ];\r
+  it.getRow(1).font = { bold: true };\r
+  for (const i of itens) {\r
+    const row = it.addRow([i.linha, i.cod_item, i.descricao, i.ncm, i.tipo_item ? \`\${i.tipo_item} \${TIPO_ITEM[String(i.tipo_item)] ?? ''}\` : '', i.unid, n(i.qtd), n(i.valor), i.origem ?? '', SIT[String(i.situacao)],\r
+      i.hipotese ?? '', n(i.base_credito), n(i.credito), i.decisao_manual ? 'sim' : '', i.motivo, i.base_legal]);\r
+    for (const k of [8, 12, 13]) row.getCell(k).numFmt = moeda;\r
+  }\r
+  it.autoFilter = { from: 'A1', to: 'P1' };\r
+  it.views = [{ state: 'frozen', ySplit: 1 }];\r
+\r
+  const cp = livro.addWorksheet('Notas de compra');\r
+  cp.columns = [{ header: 'Código do item', width: 14 }, { header: 'Chave da NF-e', width: 47 }, { header: 'Item', width: 6 }, { header: 'Data', width: 11 }, { header: 'Quantidade', width: 12 },\r
+    { header: 'CFOP', width: 7 }, { header: 'CST PIS', width: 8 }, { header: 'CST de onde', width: 12 }, { header: 'PIS+COFINS (importação)', width: 14 }];\r
+  cp.getRow(1).font = { bold: true };\r
+  for (const i of itens) {\r
+    for (const x of JSON.parse(String(i.compras_json)) as Compra[]) {\r
+      cp.addRow([i.cod_item, x.chave ?? '', x.nItem ?? '', x.data, n(x.qtd), x.cfop ?? '', x.cst ?? '', x.fonteCst === 'nota' ? 'XML fornecedor' : x.fonteCst === 'sped' ? 'SPED (entrada)' : '', x.pisCofins ? n(x.pisCofins) : '']);\r
+    }\r
+  }\r
+  return { nome: \`Credito-estoque-\${c.empresa_cnpj}-calculo-\${calculoId}.xlsx\`, bytes: new Uint8Array(await livro.xlsx.writeBuffer()) };\r
+}\r
 `,"../../packages/nucleo/src/importacao/ajustes-csv.ts":`import type { DatabaseSync } from 'node:sqlite';\r
 import { adicionarAjuste, type NovoAjuste } from '../apuracao/executar.ts';\r
 import { soAlfanumericos } from '../dados/empresas.ts';\r
@@ -16176,7 +16200,7 @@ function ultimoCalculo(db: DatabaseSync, empresa: string): unknown {\r
     .map((i) => ({ ...i, compras: JSON.parse(String(i.compras_json)), compras_json: undefined }));\r
   const decisoes = db.prepare('SELECT * FROM estoque_decisao WHERE empresa_cnpj = ? AND data_inv = ? ORDER BY cod_item').all(empresa, c.data_inv as string);\r
   const ajustes = c.apropriado_em ? db.prepare("SELECT id, competencia, valor, revogado_em FROM ajuste_apuracao WHERE empresa_cnpj = ? AND tipo = 'credito_presumido_estoque' AND descricao LIKE ? ORDER BY competencia").all(empresa, \`%(cálculo \${c.id as number},%\`) : [];\r
-  return { calculo: { ...c, avisos: JSON.parse(String(c.avisos_json)), avisos_json: undefined }, itens, decisoes, ajustes, provisorio: true };\r
+  return { calculo: { ...c, avisos: JSON.parse(String(c.avisos_json)), avisos_json: undefined }, itens, decisoes, ajustes, validadoEm: '2026-12-12' };\r
 }\r
 \r
 export function criarRotasEstoque(db: DatabaseSync): (p: Pedido) => Promise<Resposta | null> {\r
